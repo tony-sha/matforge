@@ -1,0 +1,7 @@
+/target/
+/dist/
+/node_modules/
+*.png
+*.glb
+*.tgz
+.DS_Store
