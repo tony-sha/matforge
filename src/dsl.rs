@@ -1,4 +1,4 @@
-//! Compact agent-native `.mf` DSL parser and validator.
+//! Compact agent-native `.mf` DSL parser and strict validator.
 
 use std::fmt;
 
@@ -9,6 +9,11 @@ pub const MAX_RESOLUTION: usize = 4096;
 pub const MAX_LAYERS: usize = 24;
 pub const MAX_MASK_DEPTH: usize = 8;
 
+/// Strict power-of-2 allowed resolutions only: 64, 128, 256, 512, 1024, 2048, 4096.
+pub fn is_valid_size(s: usize) -> bool {
+    matches!(s, 64 | 128 | 256 | 512 | 1024 | 2048 | 4096)
+}
+
 /// Entire language specification printed by `matforge spec` (compact, <= 1,400 tokens).
 pub const SPEC_TEXT: &str = r##"# matforge DSL v1 (.mf)
 
@@ -17,25 +22,25 @@ Every generator is exact toroidal-periodic (0.0000 wrap seam).
 
 ## Header
 material "<name>" {
-  size: 512 | 1024 | 2048 | 4096   # default 1024 (max 4096)
-  tiling_cm: <float>               # world size per tile in cm (default 200)
+  size: 64|128|256|512|1024|2048|4096  # power-of-2 integer (default 1024)
+  tiling_cm: <float>                   # >0..100000 world size cm (default 200)
   surface: wet_rock|stone|fabric|wood|metal|clay|asphalt|ceramic|organic
-  seed: <u64>                      # deterministic seed (default 42)
-  normal: dx | gl                  # dx = UE5 -Y (default), gl = Godot/Three +Y
-  normal_strength: <0.2..16.0>     # default 5.5
-  ao_strength: <0.0..1.5>          # default 0.85
-  allow_flat_roughness: true|false # default false
+  seed: <u64>                          # lossless deterministic u64 (default 42)
+  normal: dx | gl                      # dx = UE5 -Y (default), gl = Godot/Three +Y
+  normal_strength: <0.01..20.0>        # default 5.5
+  ao_strength: <0.0..2.0>              # default 0.85
+  allow_flat_roughness: true|false     # default false
 }
 
 ## Layers (up to 24, evaluated top-to-bottom)
 layer <id> = <generator> {
-  mask: <mask_expr>                # default: all (combine with '*')
+  mask: <mask_expr>                # default: all (combine with '*', depth <= 8)
   ramp("#RRGGBB", ...)             # 1..8 sRGB stops (dielectric safe: #1E..#F0)
-  rough: <lo>..<hi> | <val>        # roughness range [0.02..1.0]
-  metal: <lo>..<hi> | <val>        # metallic range [0.0..1.0]
+  rough: <lo>..<hi> | <val>        # roughness range [0.0..1.0], lo <= hi
+  metal: <lo>..<hi> | <val>        # metallic range [0.0..1.0], lo <= hi
   height_blend: <0.0..1.0>         # how strongly layer overrides base height
-  height_scale: <0.0..1.5>         # height amplitude multiplier (default 1.0)
-  height_offset: <-0.5..0.5>       # additive height offset
+  height_scale: <0.0..2.0>         # height amplitude multiplier (default 1.0)
+  height_offset: <-0.6..0.6>       # additive height offset
   wet: <0.0..1.0>                  # darkening + glossy wetness in crevices/lows
   blend: <0.0..1.0>                # layer color/rough/metal opacity (default 1.0)
   drive: height | mask | accent    # channel driving ramp & rough (default height)
@@ -43,7 +48,7 @@ layer <id> = <generator> {
 }
 
 ## Generators (positional or named args)
-- fbm(scale: 4, octaves: 4, warp: 0.2)
+- fbm(scale: 4, octaves: 4, warp: 0.2)         # scale 0..256, octaves 1..12
 - ridged(scale: 4, octaves: 4, warp: 0.2)
 - voronoi(cells: 6, jitter: 0.85, warp: 0.1)
 - strata(scale: 3, warp: 0.6)
@@ -52,35 +57,18 @@ layer <id> = <generator> {
 - wood(planks: 4, ring_scale: 7)
 - weave(threads_x: 28, threads_y: 28, bamboo: false)
 - metal_grain(scale: 4, mode: brushed|damascus|hammered)
-- cracks(cells: 7, width: 0.065)            # alias: mud_cracks
+- cracks(cells: 7, width: 0.065)               # alias: mud_cracks
 - ceramic_glaze(cells: 9)
 
-## Masks (multiply with '*', max depth 8)
+## Masks (multiply with '*', AST depth <= 8)
 - all | self_mask | base_mask | accent
 - height(lo, hi) | cavity(lo, hi) | slope(lo, hi) | ao(lo, hi)
 - noise(scale, lo, hi) | invert(<expr>)
 
-## Example
-material "mossy_rock" {
-  size: 1024, tiling_cm: 200, surface: wet_rock, seed: 42, normal: dx
-}
-layer base = strata(scale: 3.0, warp: 0.65) {
-  ramp("#2c3338", "#485157", "#6b7375")
-  rough: 0.42..0.78
-  wet: 0.35
-}
-layer moss = fbm(scale: 6.0, octaves: 4) {
-  mask: cavity(0.22, 0.78) * noise(4.0, 0.32, 0.72)
-  ramp("#2d4026", "#465e33", "#607741")
-  rough: 0.75..0.94
-  height_blend: 0.25
-  height_offset: 0.05
-}
-
 ## CLI & Outputs
-- matforge build <file.mf|--preset name> --out <dir> [--size N] [--seed N] [--normal dx|gl] [--no-render] [--json]
+- matforge build <file.mf|--preset name> --out <dir> [--size N] [--seed N] [--normal|--normal-convention dx|gl] [--no-render] [--json]
 - matforge check --dir <dir> [--json]
-- matforge gallery --out <dir> [--size 256|512] [--json]
+- matforge gallery --out <dir> [--size 64..4096] [--json]
 - matforge presets [--json] | matforge mcp --root <dir>
 Outputs: <name>_albedo.png (RGB8), <name>_normal.png (RGB8), <name>_orm.png (R=AO G=Rough B=Metal),
 <name>_height.png (Gray16), preview-sphere.png, preview-tiled-2x2.png, preview-quad.png, material-spec.json.
@@ -183,12 +171,30 @@ pub enum MaskExpr {
     Mul(Box<MaskExpr>, Box<MaskExpr>),
 }
 
+/// Computes exact AST nesting depth of a `MaskExpr` (leaf = 1, `invert`/`*` = 1 + child max).
+pub fn mask_depth(expr: &MaskExpr) -> usize {
+    match expr {
+        MaskExpr::All
+        | MaskExpr::SelfMask
+        | MaskExpr::BaseMask
+        | MaskExpr::Accent
+        | MaskExpr::Height(_, _)
+        | MaskExpr::Cavity(_, _)
+        | MaskExpr::Slope(_, _)
+        | MaskExpr::Ao(_, _)
+        | MaskExpr::Noise { .. } => 1,
+        MaskExpr::Invert(inner) => 1 + mask_depth(inner),
+        MaskExpr::Mul(a, b) => 1 + mask_depth(a).max(mask_depth(b)),
+    }
+}
+
 // --- Lexer ---
 #[derive(Debug, Clone, PartialEq)]
 enum TokKind {
     Ident(String),
     Str(String),
-    Num(f64),
+    /// Exact raw numeric lexeme preserved for lossless `u64` parsing & strict finite validation.
+    Num(String),
     LBrace,
     RBrace,
     LParen,
@@ -330,6 +336,23 @@ fn lex(src: &str) -> Result<Vec<Tok>, DslError> {
                     i += 1;
                     col += 1;
                 }
+                // Check for `-inf` / `-NaN` explicitly for crisp error message
+                if i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    let s_end = {
+                        let mut k = i;
+                        while k < bytes.len() && bytes[k].is_ascii_alphanumeric() {
+                            k += 1;
+                        }
+                        k
+                    };
+                    let kw = std::str::from_utf8(&bytes[start..s_end]).unwrap_or("");
+                    return Err(DslError {
+                        line: sl,
+                        col: sc,
+                        message: format!("invalid numeric literal '{}'", kw),
+                        hint: "use a finite decimal or integer".into(),
+                    });
+                }
                 let mut saw_digit = false;
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     saw_digit = true;
@@ -341,7 +364,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, DslError> {
                         line: sl,
                         col: sc,
                         message: "expected digits after '-'".into(),
-                        hint: "write a numeric literal such as -0.2 or 0.5".into(),
+                        hint: "write a finite numeric literal such as -0.2 or 0.5".into(),
                     });
                 }
                 if i < bytes.len() && bytes[i] == b'.' {
@@ -349,20 +372,46 @@ fn lex(src: &str) -> Result<Vec<Tok>, DslError> {
                     if !is_range {
                         i += 1;
                         col += 1;
+                        let mut frac = false;
                         while i < bytes.len() && bytes[i].is_ascii_digit() {
+                            frac = true;
                             i += 1;
                             col += 1;
                         }
+                        if !frac {
+                            return Err(DslError {
+                                line: sl,
+                                col: sc,
+                                message: "expected digits after decimal point".into(),
+                                hint: "write e.g. 1.0 instead of 1.".into(),
+                            });
+                        }
                     }
                 }
-                let s = std::str::from_utf8(&bytes[start..i]).unwrap();
-                let num = s.parse::<f64>().map_err(|_| DslError {
-                    line: sl,
-                    col: sc,
-                    message: format!("invalid number '{}'", s),
-                    hint: "use standard decimal notation".into(),
-                })?;
-                out.push(Tok { kind: TokKind::Num(num), line: sl, col: sc });
+                if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+                    i += 1;
+                    col += 1;
+                    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+                        i += 1;
+                        col += 1;
+                    }
+                    let mut exp = false;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        exp = true;
+                        i += 1;
+                        col += 1;
+                    }
+                    if !exp {
+                        return Err(DslError {
+                            line: sl,
+                            col: sc,
+                            message: "invalid scientific exponent".into(),
+                            hint: "write a finite decimal or integer".into(),
+                        });
+                    }
+                }
+                let s = std::str::from_utf8(&bytes[start..i]).unwrap().to_string();
+                out.push(Tok { kind: TokKind::Num(s), line: sl, col: sc });
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
                 let start = i;
@@ -414,53 +463,122 @@ impl Parser {
         }
     }
 
-    fn err(&self, msg: impl Into<String>, hint: impl Into<String>) -> DslError {
-        let t = self.peek();
+    fn err_at(&self, line: usize, col: usize, msg: impl Into<String>, hint: impl Into<String>) -> DslError {
         DslError {
-            line: t.line,
-            col: t.col,
+            line,
+            col,
             message: msg.into(),
             hint: hint.into(),
         }
     }
 
-    fn expect_ident(&mut self) -> Result<String, DslError> {
+    fn err(&self, msg: impl Into<String>, hint: impl Into<String>) -> DslError {
+        let t = self.peek();
+        self.err_at(t.line, t.col, msg, hint)
+    }
+
+    fn expect_ident(&mut self) -> Result<(String, usize, usize), DslError> {
         let t = self.next();
         match t.kind {
-            TokKind::Ident(s) => Ok(s),
-            _ => Err(DslError {
-                line: t.line,
-                col: t.col,
-                message: format!("expected identifier, got {:?}", t.kind),
-                hint: "use lowercase identifier names like `base` or `scale`".into(),
-            }),
+            TokKind::Ident(s) => Ok((s, t.line, t.col)),
+            _ => Err(self.err_at(
+                t.line,
+                t.col,
+                format!("expected identifier, got {:?}", t.kind),
+                "use lowercase identifier names like `base` or `scale`",
+            )),
         }
     }
 
-    fn expect_str(&mut self) -> Result<String, DslError> {
+    fn expect_str(&mut self) -> Result<(String, usize, usize), DslError> {
         let t = self.next();
         match t.kind {
-            TokKind::Str(s) => Ok(s),
-            _ => Err(DslError {
-                line: t.line,
-                col: t.col,
-                message: format!("expected quoted string, got {:?}", t.kind),
-                hint: "wrap names and hex colors in double quotes".into(),
-            }),
+            TokKind::Str(s) => Ok((s, t.line, t.col)),
+            _ => Err(self.err_at(
+                t.line,
+                t.col,
+                format!("expected quoted string, got {:?}", t.kind),
+                "wrap names and hex colors in double quotes",
+            )),
         }
     }
 
-    fn expect_num(&mut self) -> Result<f64, DslError> {
+    fn expect_f64(&mut self) -> Result<(f64, usize, usize), DslError> {
         let t = self.next();
         match t.kind {
-            TokKind::Num(n) if n.is_finite() => Ok(n),
-            _ => Err(DslError {
-                line: t.line,
-                col: t.col,
-                message: format!("expected number, got {:?}", t.kind),
-                hint: "provide a finite decimal or integer".into(),
-            }),
+            TokKind::Num(ref raw) => {
+                let n = raw.parse::<f64>().map_err(|_| {
+                    self.err_at(t.line, t.col, format!("invalid number '{}'", raw), "use finite decimal")
+                })?;
+                if !n.is_finite() {
+                    return Err(self.err_at(
+                        t.line,
+                        t.col,
+                        format!("non-finite number '{}' is forbidden", raw),
+                        "use a finite decimal value",
+                    ));
+                }
+                Ok((n, t.line, t.col))
+            }
+            TokKind::Ident(s) => Err(self.err_at(
+                t.line,
+                t.col,
+                format!("expected finite number, got '{}'", s),
+                "use a finite decimal or integer (NaN/inf are forbidden)",
+            )),
+            _ => Err(self.err_at(
+                t.line,
+                t.col,
+                format!("expected number, got {:?}", t.kind),
+                "provide a finite decimal or integer",
+            )),
         }
+    }
+
+    fn expect_u64_exact(&mut self, field: &str) -> Result<(u64, usize, usize), DslError> {
+        let t = self.next();
+        match t.kind {
+            TokKind::Num(ref raw) => {
+                if raw.starts_with('-') || raw.contains('.') || raw.contains('e') || raw.contains('E') {
+                    return Err(self.err_at(
+                        t.line,
+                        t.col,
+                        format!("{} must be a non-negative integer, got '{}'", field, raw),
+                        "pass an exact integer without decimals or sign",
+                    ));
+                }
+                let u = raw.parse::<u64>().map_err(|_| {
+                    self.err_at(
+                        t.line,
+                        t.col,
+                        format!("{} '{}' overflows u64", field, raw),
+                        "pass a value in 0..=18446744073709551615",
+                    )
+                })?;
+                Ok((u, t.line, t.col))
+            }
+            _ => Err(self.err_at(
+                t.line,
+                t.col,
+                format!("{} expects an exact non-negative integer", field),
+                "pass an integer like 42",
+            )),
+        }
+    }
+
+    fn expect_f32_range(&mut self, field: &str, min: f64, max: f64, inclusive_min: bool) -> Result<f32, DslError> {
+        let (v, line, col) = self.expect_f64()?;
+        let min_ok = if inclusive_min { v >= min } else { v > min };
+        if !min_ok || v > max {
+            let sym = if inclusive_min { "[" } else { "(" };
+            return Err(self.err_at(
+                line,
+                col,
+                format!("{} {} out of range {}{}, {}]", field, v, sym, min, max),
+                format!("choose a finite value in {}{}, {}]", sym, min, max),
+            ));
+        }
+        Ok(v as f32)
     }
 
     fn expect(&mut self, kind: &TokKind, hint: &str) -> Result<(), DslError> {
@@ -468,26 +586,30 @@ impl Parser {
         if &t.kind == kind {
             Ok(())
         } else {
-            Err(DslError {
-                line: t.line,
-                col: t.col,
-                message: format!("expected {:?}, got {:?}", kind, t.kind),
-                hint: hint.into(),
-            })
+            Err(self.err_at(
+                t.line,
+                t.col,
+                format!("expected {:?}, got {:?}", kind, t.kind),
+                hint,
+            ))
         }
     }
 
     fn parse_material(&mut self) -> Result<MaterialDef, DslError> {
-        let kw = self.expect_ident()?;
+        let (kw, kl, kc) = self.expect_ident()?;
         if kw != "material" {
-            return Err(self.err(
+            return Err(self.err_at(
+                kl,
+                kc,
                 format!("expected 'material' declaration, got '{}'", kw),
                 "start script with: material \"my_mat\" { ... }",
             ));
         }
-        let name = self.expect_str()?;
+        let (name, nl, nc) = self.expect_str()?;
         if !is_safe_name(&name) {
-            return Err(self.err(
+            return Err(self.err_at(
+                nl,
+                nc,
                 format!("invalid material name '{}'", name),
                 "use letters, digits, underscores, or hyphens (no path separators)",
             ));
@@ -516,61 +638,65 @@ impl Parser {
             if matches!(self.peek().kind, TokKind::Eof) {
                 return Err(self.err("unclosed material block", "add closing '}'"));
             }
-            let key = self.expect_ident()?;
+            let (key, kline, kcol) = self.expect_ident()?;
             self.expect(&TokKind::Colon, "separate key and value with ':'")?;
             match key.as_str() {
                 "size" => {
-                    let s = self.expect_num()? as usize;
-                    if s < 64 || s > MAX_RESOLUTION {
-                        return Err(self.err(
-                            format!("size {} out of bounds", s),
-                            "choose 512, 1024, 2048, or 4096",
+                    let (s, sl, sc) = self.expect_u64_exact("size")?;
+                    if !is_valid_size(s as usize) {
+                        return Err(self.err_at(
+                            sl,
+                            sc,
+                            format!("size {} must be a power of 2 in 64..=4096", s),
+                            "use 64, 128, 256, 512, 1024, 2048, or 4096",
                         ));
                     }
-                    def.size = s;
+                    def.size = s as usize;
                 }
                 "tiling_cm" => {
-                    let v = self.expect_num()? as f32;
-                    def.tiling_cm = v.clamp(1.0, 100_000.0);
+                    def.tiling_cm = self.expect_f32_range("tiling_cm", 0.0, 100_000.0, false)?;
                 }
                 "surface" => {
-                    let s = self.expect_ident()?;
+                    let (s, sl, sc) = self.expect_ident()?;
                     def.surface_type = SurfaceType::parse(&s).ok_or_else(|| {
-                        self.err(
+                        self.err_at(
+                            sl,
+                            sc,
                             format!("unknown surface type '{}'", s),
                             "use wet_rock, stone, fabric, wood, metal, clay, asphalt, ceramic, or organic",
                         )
                     })?;
                 }
                 "seed" => {
-                    let n = self.expect_num()?;
-                    if n < 0.0 {
-                        return Err(self.err("seed must be non-negative", "use 0..u64::MAX"));
-                    }
-                    def.seed = n as u64;
+                    let (sd, _, _) = self.expect_u64_exact("seed")?;
+                    def.seed = sd;
                 }
                 "normal" => {
-                    let s = self.expect_ident()?;
+                    let (s, sl, sc) = self.expect_ident()?;
                     def.normal_convention = NormalConvention::parse(&s).ok_or_else(|| {
-                        self.err(
+                        self.err_at(
+                            sl,
+                            sc,
                             format!("unknown normal convention '{}'", s),
                             "use 'dx' (DirectX -Y) or 'gl' (OpenGL +Y)",
                         )
                     })?;
                 }
                 "normal_strength" => {
-                    def.normal_strength = (self.expect_num()? as f32).clamp(0.1, 20.0);
+                    def.normal_strength = self.expect_f32_range("normal_strength", 0.0, 20.0, false)?;
                 }
                 "ao_strength" => {
-                    def.ao_strength = (self.expect_num()? as f32).clamp(0.0, 2.0);
+                    def.ao_strength = self.expect_f32_range("ao_strength", 0.0, 2.0, true)?;
                 }
                 "allow_flat_roughness" => {
-                    let s = self.expect_ident()?;
+                    let (s, sl, sc) = self.expect_ident()?;
                     def.allow_flat_roughness = match s.as_str() {
                         "true" => true,
                         "false" => false,
                         _ => {
-                            return Err(self.err(
+                            return Err(self.err_at(
+                                sl,
+                                sc,
                                 format!("expected true/false, got '{}'", s),
                                 "write allow_flat_roughness: true",
                             ))
@@ -578,7 +704,9 @@ impl Parser {
                     };
                 }
                 other => {
-                    return Err(self.err(
+                    return Err(self.err_at(
+                        kline,
+                        kcol,
                         format!("unknown material property '{}'", other),
                         "run `matforge spec` to see valid material properties",
                     ));
@@ -607,14 +735,16 @@ impl Parser {
     }
 
     fn parse_layer(&mut self) -> Result<LayerDef, DslError> {
-        let kw = self.expect_ident()?;
+        let (kw, kl, kc) = self.expect_ident()?;
         if kw != "layer" {
-            return Err(self.err(
+            return Err(self.err_at(
+                kl,
+                kc,
                 format!("expected 'layer', got '{}'", kw),
                 "define layers with: layer <id> = <generator>(...) { ... }",
             ));
         }
-        let id = self.expect_ident()?;
+        let (id, _, _) = self.expect_ident()?;
         self.expect(&TokKind::Eq, "add '=' after layer name")?;
         let generator = self.parse_generator()?;
 
@@ -649,7 +779,7 @@ impl Parser {
             if matches!(self.peek().kind, TokKind::Eof) {
                 return Err(self.err("unclosed layer block", "add closing '}'"));
             }
-            let key = self.expect_ident()?;
+            let (key, kline, kcol) = self.expect_ident()?;
             if key == "ramp" && matches!(self.peek().kind, TokKind::LParen) {
                 self.next();
                 let mut stops = Vec::new();
@@ -659,23 +789,29 @@ impl Parser {
                         self.next();
                         break;
                     }
-                    let hex = self.expect_str()?;
+                    let (hex, hl, hc) = self.expect_str()?;
                     let rgb = parse_hex_color(&hex).ok_or_else(|| {
-                        self.err(
+                        self.err_at(
+                            hl,
+                            hc,
                             format!("invalid hex color '{}'", hex),
                             "use 6-digit hex like \"#3a4248\"",
                         )
                     })?;
                     stops.push(rgb);
                     if stops.len() > 8 {
-                        return Err(self.err(
+                        return Err(self.err_at(
+                            hl,
+                            hc,
                             "ramp supports at most 8 stops",
                             "trim ramp to 2..8 hex colors",
                         ));
                     }
                 }
                 if stops.is_empty() {
-                    return Err(self.err(
+                    return Err(self.err_at(
+                        kline,
+                        kcol,
                         "ramp() cannot be empty",
                         "pass at least one hex color like ramp(\"#404040\", \"#707070\")",
                     ));
@@ -686,44 +822,78 @@ impl Parser {
             self.expect(&TokKind::Colon, "separate layer property and value with ':'")?;
             match key.as_str() {
                 "mask" => {
-                    layer.mask = self.parse_mask(0)?;
+                    let ml = self.peek().line;
+                    let mc = self.peek().col;
+                    let expr = self.parse_mask(0)?;
+                    let depth = mask_depth(&expr);
+                    if depth > MAX_MASK_DEPTH {
+                        return Err(self.err_at(
+                            ml,
+                            mc,
+                            format!(
+                                "mask expression depth {} exceeds maximum allowed depth {}",
+                                depth, MAX_MASK_DEPTH
+                            ),
+                            "simplify mask expression (at most 8 nested levels)",
+                        ));
+                    }
+                    layer.mask = expr;
                 }
                 "rough" => {
-                    let (lo, hi) = self.parse_range()?;
-                    layer.rough_min = lo.clamp(0.02, 1.0);
-                    layer.rough_max = hi.clamp(0.02, 1.0);
+                    let (lo, hi, rl, rc) = self.parse_unit_range("rough")?;
+                    if lo > hi {
+                        return Err(self.err_at(
+                            rl,
+                            rc,
+                            format!("rough range {}..{} has lo > hi", lo, hi),
+                            "write rough: <min>..<max> with min <= max",
+                        ));
+                    }
+                    layer.rough_min = lo;
+                    layer.rough_max = hi;
                 }
                 "metal" => {
-                    let (lo, hi) = self.parse_range()?;
-                    layer.metal_min = lo.clamp(0.0, 1.0);
-                    layer.metal_max = hi.clamp(0.0, 1.0);
+                    let (lo, hi, ml, mc) = self.parse_unit_range("metal")?;
+                    if lo > hi {
+                        return Err(self.err_at(
+                            ml,
+                            mc,
+                            format!("metal range {}..{} has lo > hi", lo, hi),
+                            "write metal: <min>..<max> with min <= max",
+                        ));
+                    }
+                    layer.metal_min = lo;
+                    layer.metal_max = hi;
                 }
                 "height_blend" => {
-                    layer.height_blend = (self.expect_num()? as f32).clamp(0.0, 1.0);
+                    layer.height_blend = self.expect_f32_range("height_blend", 0.0, 1.0, true)?;
                 }
                 "height_scale" => {
-                    layer.height_scale = (self.expect_num()? as f32).clamp(0.0, 2.0);
+                    layer.height_scale = self.expect_f32_range("height_scale", 0.0, 2.0, true)?;
                 }
                 "height_offset" => {
-                    layer.height_offset = (self.expect_num()? as f32).clamp(-0.6, 0.6);
+                    layer.height_offset = self.expect_f32_range("height_offset", -0.6, 0.6, true)?;
                 }
                 "wet" => {
-                    layer.wet = (self.expect_num()? as f32).clamp(0.0, 1.0);
+                    layer.wet = self.expect_f32_range("wet", 0.0, 1.0, true)?;
                 }
                 "blend" => {
-                    layer.blend = (self.expect_num()? as f32).clamp(0.0, 1.0);
+                    layer.blend = self.expect_f32_range("blend", 0.0, 1.0, true)?;
                 }
                 "seed_offset" => {
-                    layer.seed_offset = self.expect_num()?.max(0.0) as u64;
+                    let (so, _, _) = self.expect_u64_exact("seed_offset")?;
+                    layer.seed_offset = so;
                 }
                 "drive" => {
-                    let s = self.expect_ident()?;
+                    let (s, dl, dc) = self.expect_ident()?;
                     layer.drive = match s.as_str() {
                         "height" => DriveChannel::Height,
                         "mask" => DriveChannel::Mask,
                         "accent" => DriveChannel::Accent,
                         _ => {
-                            return Err(self.err(
+                            return Err(self.err_at(
+                                dl,
+                                dc,
                                 format!("unknown drive channel '{}'", s),
                                 "use height, mask, or accent",
                             ))
@@ -731,7 +901,9 @@ impl Parser {
                     };
                 }
                 other => {
-                    return Err(self.err(
+                    return Err(self.err_at(
+                        kline,
+                        kcol,
                         format!("unknown layer property '{}'", other),
                         "run `matforge spec` for supported layer properties",
                     ));
@@ -741,18 +913,20 @@ impl Parser {
         Ok(layer)
     }
 
-    fn parse_range(&mut self) -> Result<(f32, f32), DslError> {
-        let a = self.expect_num()? as f32;
+    fn parse_unit_range(&mut self, field: &str) -> Result<(f32, f32, usize, usize), DslError> {
+        let rl = self.peek().line;
+        let rc = self.peek().col;
+        let a = self.expect_f32_range(field, 0.0, 1.0, true)?;
         if matches!(self.peek().kind, TokKind::DotDot) {
             self.next();
-            let b = self.expect_num()? as f32;
-            Ok((a, b))
+            let b = self.expect_f32_range(field, 0.0, 1.0, true)?;
+            Ok((a, b, rl, rc))
         } else {
-            Ok((a, a))
+            Ok((a, a, rl, rc))
         }
     }
 
-    fn parse_args(&mut self) -> Result<Vec<(Option<String>, ArgVal)>, DslError> {
+    fn parse_args(&mut self) -> Result<Vec<(Option<String>, ArgVal, usize, usize)>, DslError> {
         let mut args = Vec::new();
         if !matches!(self.peek().kind, TokKind::LParen) {
             return Ok(args);
@@ -767,7 +941,6 @@ impl Parser {
             if args.len() > 12 {
                 return Err(self.err("too many arguments", "check generator signature"));
             }
-            // Named arg `ident: val` or bare ident / number / string
             if matches!(self.peek().kind, TokKind::Ident(_)) {
                 let look_colon = self
                     .toks
@@ -775,15 +948,17 @@ impl Parser {
                     .map(|t| t.kind == TokKind::Colon)
                     .unwrap_or(false);
                 if look_colon {
-                    let name = self.expect_ident()?;
+                    let (name, nl, nc) = self.expect_ident()?;
                     self.next(); // ':'
                     let val = self.parse_arg_val()?;
-                    args.push((Some(name), val));
+                    args.push((Some(name), val, nl, nc));
                     continue;
                 }
             }
+            let al = self.peek().line;
+            let ac = self.peek().col;
             let val = self.parse_arg_val()?;
-            args.push((None, val));
+            args.push((None, val, al, ac));
         }
         Ok(args)
     }
@@ -791,118 +966,250 @@ impl Parser {
     fn parse_arg_val(&mut self) -> Result<ArgVal, DslError> {
         let t = self.next();
         match t.kind {
-            TokKind::Num(n) if n.is_finite() => Ok(ArgVal::Num(n)),
+            TokKind::Num(ref raw) => {
+                let n = raw.parse::<f64>().map_err(|_| {
+                    self.err_at(t.line, t.col, format!("invalid number '{}'", raw), "use finite decimal")
+                })?;
+                if !n.is_finite() {
+                    return Err(self.err_at(
+                        t.line,
+                        t.col,
+                        format!("non-finite number '{}' is forbidden", raw),
+                        "use finite decimal",
+                    ));
+                }
+                Ok(ArgVal::Num(n, raw.clone()))
+            }
             TokKind::Ident(s) => Ok(ArgVal::Ident(s)),
             TokKind::Str(s) => Ok(ArgVal::Ident(s)),
-            _ => Err(DslError {
-                line: t.line,
-                col: t.col,
-                message: format!("expected argument value, got {:?}", t.kind),
-                hint: "pass a number, bool, or mode name".into(),
-            }),
+            _ => Err(self.err_at(
+                t.line,
+                t.col,
+                format!("expected argument value, got {:?}", t.kind),
+                "pass a finite number, bool, or mode name",
+            )),
         }
     }
 
     fn parse_generator(&mut self) -> Result<Generator, DslError> {
-        let name = self.expect_ident()?;
+        let (name, gl, gc) = self.expect_ident()?;
         let args = self.parse_args()?;
 
-        let get_num = |idx: usize, key: &str, default: f32| -> f32 {
-            for (k, v) in &args {
-                if k.as_deref() == Some(key) {
-                    if let ArgVal::Num(n) = v {
-                        return *n as f32;
-                    }
-                }
+        let find_arg = |idx: usize, key: &str| -> Option<&(Option<String>, ArgVal, usize, usize)> {
+            if let Some(found) = args.iter().find(|(k, _, _, _)| k.as_deref() == Some(key)) {
+                return Some(found);
             }
-            if let Some((None, ArgVal::Num(n))) = args.get(idx) {
-                return *n as f32;
-            }
-            default
+            args.get(idx).filter(|(k, _, _, _)| k.is_none())
         };
-        let get_ident = |idx: usize, key: &str, default: &str| -> String {
-            for (k, v) in &args {
-                if k.as_deref() == Some(key) {
-                    if let ArgVal::Ident(s) = v {
-                        return s.clone();
+
+        let req_f32 = |idx: usize, key: &str, default: f64, min: f64, max: f64, inc_min: bool| -> Result<f32, DslError> {
+            match find_arg(idx, key) {
+                None => Ok(default as f32),
+                Some((_, ArgVal::Num(n, _), al, ac)) => {
+                    let ok_min = if inc_min { *n >= min } else { *n > min };
+                    if !n.is_finite() || !ok_min || *n > max {
+                        let sym = if inc_min { "[" } else { "(" };
+                        return Err(self.err_at(
+                            *al,
+                            *ac,
+                            format!("{} {} out of range {}{}, {}]", key, n, sym, min, max),
+                            format!("pass a value in {}{}, {}]", sym, min, max),
+                        ));
+                    }
+                    Ok(*n as f32)
+                }
+                Some((_, ArgVal::Ident(s), al, ac)) => Err(self.err_at(
+                    *al,
+                    *ac,
+                    format!("{} expected number, got '{}'", key, s),
+                    "pass a finite number",
+                )),
+            }
+        };
+
+        let req_int = |idx: usize, key: &str, default: i32, min: i32, max: i32| -> Result<i32, DslError> {
+            match find_arg(idx, key) {
+                None => Ok(default),
+                Some((_, ArgVal::Num(n, raw), al, ac)) => {
+                    if raw.contains('.') || raw.contains('e') || raw.contains('E') || !n.is_finite() {
+                        return Err(self.err_at(
+                            *al,
+                            *ac,
+                            format!("{} must be an integer, got '{}'", key, raw),
+                            format!("pass an integer in {}..={}", min, max),
+                        ));
+                    }
+                    let v = raw.parse::<i64>().map_err(|_| {
+                        self.err_at(
+                            *al,
+                            *ac,
+                            format!("{} '{}' out of range {}..={}", key, raw, min, max),
+                            format!("pass an integer in {}..={}", min, max),
+                        )
+                    })?;
+                    if v < min as i64 || v > max as i64 {
+                        return Err(self.err_at(
+                            *al,
+                            *ac,
+                            format!("{} {} out of range {}..={}", key, v, min, max),
+                            format!("pass an integer in {}..={}", min, max),
+                        ));
+                    }
+                    Ok(v as i32)
+                }
+                Some((_, ArgVal::Ident(s), al, ac)) => Err(self.err_at(
+                    *al,
+                    *ac,
+                    format!("{} expected integer, got '{}'", key, s),
+                    format!("pass an integer in {}..={}", min, max),
+                )),
+            }
+        };
+
+        let get_ident = |idx: usize, key: &str, default: &str| -> Result<(String, usize, usize), DslError> {
+            match find_arg(idx, key) {
+                None => Ok((default.to_string(), gl, gc)),
+                Some((_, ArgVal::Ident(s), al, ac)) => Ok((s.clone(), *al, *ac)),
+                Some((_, ArgVal::Num(_, raw), al, ac)) => Err(self.err_at(
+                    *al,
+                    *ac,
+                    format!("{} expected identifier, got '{}'", key, raw),
+                    "pass a named mode or boolean",
+                )),
+            }
+        };
+
+        // Check for unknown named args
+        let check_keys = |allowed: &[&str]| -> Result<(), DslError> {
+            for (k, _, al, ac) in &args {
+                if let Some(name_k) = k {
+                    if !allowed.contains(&name_k.as_str()) {
+                        return Err(self.err_at(
+                            *al,
+                            *ac,
+                            format!("unknown argument '{}' for generator '{}'", name_k, name),
+                            format!("allowed args: {}", allowed.join(", ")),
+                        ));
                     }
                 }
             }
-            if let Some((None, ArgVal::Ident(s))) = args.get(idx) {
-                return s.clone();
-            }
-            default.to_string()
+            Ok(())
         };
 
         match name.as_str() {
-            "fbm" => Ok(Generator::Fbm {
-                scale: get_num(0, "scale", 4.0).clamp(1.0, 64.0),
-                octaves: (get_num(1, "octaves", 4.0).round() as u32).clamp(1, 8),
-                warp: get_num(2, "warp", 0.15).clamp(0.0, 2.0),
-            }),
-            "ridged" => Ok(Generator::Ridged {
-                scale: get_num(0, "scale", 4.0).clamp(1.0, 64.0),
-                octaves: (get_num(1, "octaves", 4.0).round() as u32).clamp(1, 8),
-                warp: get_num(2, "warp", 0.15).clamp(0.0, 2.0),
-            }),
-            "voronoi" => Ok(Generator::Voronoi {
-                cells: (get_num(0, "cells", 6.0).round() as i32).clamp(1, 48),
-                jitter: get_num(1, "jitter", 0.85).clamp(0.0, 1.0),
-                warp: get_num(2, "warp", 0.1).clamp(0.0, 1.5),
-            }),
-            "strata" => Ok(Generator::Strata {
-                scale: get_num(0, "scale", 3.0).clamp(1.0, 24.0),
-                warp: get_num(1, "warp", 0.6).clamp(0.0, 2.0),
-            }),
-            "bricks" => Ok(Generator::Bricks {
-                cols: (get_num(0, "cols", 4.0).round() as i32).clamp(1, 32),
-                rows: (get_num(1, "rows", 8.0).round() as i32).clamp(1, 32),
-                mortar: get_num(2, "mortar", 0.06).clamp(0.01, 0.25),
-                warp: get_num(3, "warp", 0.2).clamp(0.0, 1.5),
-            }),
-            "cobble" => Ok(Generator::Cobble {
-                cells: (get_num(0, "cells", 6.0).round() as i32).clamp(2, 32),
-                mortar: get_num(1, "mortar", 0.07).clamp(0.02, 0.25),
-                warp: get_num(2, "warp", 0.35).clamp(0.0, 1.5),
-            }),
-            "wood" => Ok(Generator::Wood {
-                planks: (get_num(0, "planks", 4.0).round() as i32).clamp(1, 24),
-                ring_scale: get_num(1, "ring_scale", 7.0).clamp(2.0, 32.0),
-            }),
+            "fbm" => {
+                check_keys(&["scale", "octaves", "warp"])?;
+                Ok(Generator::Fbm {
+                    scale: req_f32(0, "scale", 4.0, 0.0, 256.0, false)?,
+                    octaves: req_int(1, "octaves", 4, 1, 12)? as u32,
+                    warp: req_f32(2, "warp", 0.15, 0.0, 4.0, true)?,
+                })
+            }
+            "ridged" => {
+                check_keys(&["scale", "octaves", "warp"])?;
+                Ok(Generator::Ridged {
+                    scale: req_f32(0, "scale", 4.0, 0.0, 256.0, false)?,
+                    octaves: req_int(1, "octaves", 4, 1, 12)? as u32,
+                    warp: req_f32(2, "warp", 0.15, 0.0, 4.0, true)?,
+                })
+            }
+            "voronoi" => {
+                check_keys(&["cells", "jitter", "warp"])?;
+                Ok(Generator::Voronoi {
+                    cells: req_int(0, "cells", 6, 1, 256)?,
+                    jitter: req_f32(1, "jitter", 0.85, 0.0, 1.0, true)?,
+                    warp: req_f32(2, "warp", 0.1, 0.0, 4.0, true)?,
+                })
+            }
+            "strata" => {
+                check_keys(&["scale", "warp"])?;
+                Ok(Generator::Strata {
+                    scale: req_f32(0, "scale", 3.0, 0.0, 256.0, false)?,
+                    warp: req_f32(1, "warp", 0.6, 0.0, 4.0, true)?,
+                })
+            }
+            "bricks" => {
+                check_keys(&["cols", "rows", "mortar", "warp"])?;
+                Ok(Generator::Bricks {
+                    cols: req_int(0, "cols", 4, 1, 256)?,
+                    rows: req_int(1, "rows", 8, 1, 256)?,
+                    mortar: req_f32(2, "mortar", 0.06, 0.0, 0.45, false)?,
+                    warp: req_f32(3, "warp", 0.2, 0.0, 4.0, true)?,
+                })
+            }
+            "cobble" => {
+                check_keys(&["cells", "mortar", "warp"])?;
+                Ok(Generator::Cobble {
+                    cells: req_int(0, "cells", 6, 2, 256)?,
+                    mortar: req_f32(1, "mortar", 0.07, 0.0, 0.45, false)?,
+                    warp: req_f32(2, "warp", 0.35, 0.0, 4.0, true)?,
+                })
+            }
+            "wood" => {
+                check_keys(&["planks", "ring_scale"])?;
+                Ok(Generator::Wood {
+                    planks: req_int(0, "planks", 4, 1, 256)?,
+                    ring_scale: req_f32(1, "ring_scale", 7.0, 0.0, 256.0, false)?,
+                })
+            }
             "weave" => {
-                let bamboo_s = get_ident(2, "bamboo", "false");
+                check_keys(&["threads_x", "threads_y", "bamboo"])?;
+                let (bamboo_s, bl, bc) = get_ident(2, "bamboo", "false")?;
+                let bamboo = match bamboo_s.as_str() {
+                    "true" | "bamboo" => true,
+                    "false" | "linen" => false,
+                    _ => {
+                        return Err(self.err_at(
+                            bl,
+                            bc,
+                            format!("invalid bamboo flag '{}'", bamboo_s),
+                            "use true or false",
+                        ))
+                    }
+                };
                 Ok(Generator::Weave {
-                    threads_x: (get_num(0, "threads_x", 28.0).round() as i32).clamp(2, 96),
-                    threads_y: (get_num(1, "threads_y", 28.0).round() as i32).clamp(2, 96),
-                    bamboo: bamboo_s == "true" || bamboo_s == "bamboo",
+                    threads_x: req_int(0, "threads_x", 28, 2, 256)?,
+                    threads_y: req_int(1, "threads_y", 28, 2, 256)?,
+                    bamboo,
                 })
             }
             "metal_grain" => {
-                let mode_s = get_ident(1, "mode", "brushed");
+                check_keys(&["scale", "mode"])?;
+                let (mode_s, ml, mc) = get_ident(1, "mode", "brushed")?;
                 let mode = match mode_s.to_ascii_lowercase().as_str() {
                     "brushed" => 0,
                     "damascus" => 1,
                     "hammered" => 2,
                     _ => {
-                        return Err(self.err(
+                        return Err(self.err_at(
+                            ml,
+                            mc,
                             format!("unknown metal_grain mode '{}'", mode_s),
                             "use brushed, damascus, or hammered",
                         ))
                     }
                 };
                 Ok(Generator::MetalGrain {
-                    scale: get_num(0, "scale", 4.0).clamp(1.0, 24.0),
+                    scale: req_f32(0, "scale", 4.0, 0.0, 256.0, false)?,
                     mode,
                 })
             }
-            "cracks" | "mud_cracks" => Ok(Generator::Cracks {
-                cells: (get_num(0, "cells", 7.0).round() as i32).clamp(2, 32),
-                width: get_num(1, "width", 0.065).clamp(0.015, 0.22),
-            }),
-            "ceramic_glaze" => Ok(Generator::CeramicGlaze {
-                cells: (get_num(0, "cells", 9.0).round() as i32).clamp(3, 32),
-            }),
-            other => Err(self.err(
+            "cracks" | "mud_cracks" => {
+                check_keys(&["cells", "width"])?;
+                Ok(Generator::Cracks {
+                    cells: req_int(0, "cells", 7, 2, 256)?,
+                    width: req_f32(1, "width", 0.065, 0.0, 0.45, false)?,
+                })
+            }
+            "ceramic_glaze" => {
+                check_keys(&["cells"])?;
+                Ok(Generator::CeramicGlaze {
+                    cells: req_int(0, "cells", 9, 3, 256)?,
+                })
+            }
+            other => Err(self.err_at(
+                gl,
+                gc,
                 format!("unknown generator '{}'", other),
                 "use fbm, ridged, voronoi, strata, bricks, cobble, wood, weave, metal_grain, cracks, or ceramic_glaze",
             )),
@@ -910,15 +1217,25 @@ impl Parser {
     }
 
     fn parse_mask(&mut self, depth: usize) -> Result<MaskExpr, DslError> {
-        if depth > MAX_MASK_DEPTH {
+        if depth >= MAX_MASK_DEPTH {
             return Err(self.err(
-                "mask nesting depth exceeded",
+                format!("mask nesting depth exceeded maximum {}", MAX_MASK_DEPTH),
                 "simplify mask expression (max depth 8)",
             ));
         }
         let mut lhs = self.parse_mask_atom(depth)?;
+        let mut chain_len = 1usize;
         while matches!(self.peek().kind, TokKind::Star) {
-            self.next();
+            let st = self.next();
+            chain_len += 1;
+            if depth + chain_len > MAX_MASK_DEPTH {
+                return Err(self.err_at(
+                    st.line,
+                    st.col,
+                    format!("mask expression depth exceeds maximum {}", MAX_MASK_DEPTH),
+                    "simplify chained '*' mask terms (max depth 8)",
+                ));
+            }
             let rhs = self.parse_mask_atom(depth + 1)?;
             lhs = MaskExpr::Mul(Box::new(lhs), Box::new(rhs));
         }
@@ -926,7 +1243,7 @@ impl Parser {
     }
 
     fn parse_mask_atom(&mut self, depth: usize) -> Result<MaskExpr, DslError> {
-        let name = self.expect_ident()?;
+        let (name, ml, mc) = self.expect_ident()?;
         match name.as_str() {
             "all" => Ok(MaskExpr::All),
             "self_mask" => Ok(MaskExpr::SelfMask),
@@ -940,9 +1257,17 @@ impl Parser {
             }
             "height" | "cavity" | "slope" | "ao" => {
                 self.expect(&TokKind::LParen, "write mask(lo, hi)")?;
-                let lo = self.expect_num()? as f32;
+                let lo = self.expect_f32_range(&name, 0.0, 1.0, true)?;
                 self.skip_commas();
-                let hi = self.expect_num()? as f32;
+                let hi = self.expect_f32_range(&name, 0.0, 1.0, true)?;
+                if lo > hi {
+                    return Err(self.err_at(
+                        ml,
+                        mc,
+                        format!("{}({}, {}) has lo > hi", name, lo, hi),
+                        "ensure lo <= hi",
+                    ));
+                }
                 self.expect(&TokKind::RParen, "close mask arguments with ')'")?;
                 Ok(match name.as_str() {
                     "height" => MaskExpr::Height(lo, hi),
@@ -953,15 +1278,25 @@ impl Parser {
             }
             "noise" => {
                 self.expect(&TokKind::LParen, "write noise(scale, lo, hi)")?;
-                let scale = (self.expect_num()? as f32).clamp(1.0, 64.0);
+                let scale = self.expect_f32_range("noise.scale", 0.0, 256.0, false)?;
                 self.skip_commas();
-                let lo = self.expect_num()? as f32;
+                let lo = self.expect_f32_range("noise.lo", 0.0, 1.0, true)?;
                 self.skip_commas();
-                let hi = self.expect_num()? as f32;
+                let hi = self.expect_f32_range("noise.hi", 0.0, 1.0, true)?;
+                if lo > hi {
+                    return Err(self.err_at(
+                        ml,
+                        mc,
+                        format!("noise({}, {}, {}) has lo > hi", scale, lo, hi),
+                        "ensure lo <= hi",
+                    ));
+                }
                 self.expect(&TokKind::RParen, "close noise() with ')'")?;
                 Ok(MaskExpr::Noise { scale, lo, hi })
             }
-            other => Err(self.err(
+            other => Err(self.err_at(
+                ml,
+                mc,
                 format!("unknown mask '{}'", other),
                 "use all, self_mask, base_mask, accent, height(a,b), cavity(a,b), slope(a,b), ao(a,b), noise(s,a,b), or invert(m)",
             )),
@@ -970,7 +1305,7 @@ impl Parser {
 }
 
 enum ArgVal {
-    Num(f64),
+    Num(f64, String),
     Ident(String),
 }
 

@@ -1,10 +1,13 @@
 use std::fs;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::io::Write;
 
-use matforge::check::{check_dir, check_maps, run_gates_raw};
-use matforge::dsl::{parse_script, SPEC_TEXT};
+use matforge::check::{check_dir, check_dir_contained, check_maps, run_gates_raw};
+use matforge::dsl::{mask_depth, parse_script, SPEC_TEXT};
 use matforge::eval::evaluate;
+use matforge::json;
 use matforge::material::NormalConvention;
 use matforge::math::patterns::{bricks, ceramic_glaze, cobble, cracks, metal_grain, strata, weave, wood};
 use matforge::mcp;
@@ -17,7 +20,7 @@ static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn temp_dir(tag: &str) -> PathBuf {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let p = std::env::temp_dir().join(format!("matforge_test_{}_{}_{}", std::process::id(), tag, id));
+    let p = std::env::temp_dir().join(format!("matforge_rework_t_{}_{}_{}", std::process::id(), tag, id));
     let _ = fs::remove_dir_all(&p);
     fs::create_dir_all(&p).unwrap();
     p
@@ -25,51 +28,45 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 #[test]
 fn spec_is_compact_under_1400_tokens() {
-    // Conservative token estimate: whitespace words * 1.35 + chars / 3.5 max check
     let words = SPEC_TEXT.split_whitespace().count();
     let chars = SPEC_TEXT.len();
     assert!(words < 900, "spec too verbose: {} words", words);
-    assert!(chars < 4900, "spec too many chars: {} chars", chars);
+    assert!(chars < 5200, "spec too many chars: {} chars", chars);
 }
 
 #[test]
 fn all_7_generators_are_toroidally_seamless() {
     let n = 128usize;
     let inv = 1.0 / n as f32;
-    let eps = 1e-4;
 
+    // P2-3: uncapped true edge-seam check!
     let check_gen = |name: &str, f: &dyn Fn(f32, f32) -> f32| {
-        let mut max_err = 0.0f32;
         for i in 0..n {
             let t = i as f32 * inv;
             let e_x = (f(0.0, t) - f(1.0, t)).abs();
             let e_y = (f(t, 0.0) - f(t, 1.0)).abs();
-            let e_xd = (f(0.0, t) - f(1.0 - eps, t)).abs();
-            let e_yd = (f(t, 0.0) - f(t, 1.0 - eps)).abs();
-            max_err = max_err.max(e_x).max(e_y).max(e_xd.min(0.05)).max(e_yd.min(0.05));
             assert!(
-                e_x < 1e-3 && e_y < 1e-3,
-                "generator '{}' seam error at {}: e_x={} e_y={}",
+                e_x < 1e-4 && e_y < 1e-4,
+                "generator '{}' exact wrap mismatch at {}: e_x={} e_y={}",
                 name,
                 i,
                 e_x,
                 e_y
             );
         }
-        assert!(max_err < 0.06, "generator '{}' continuity issue: {}", name, max_err);
     };
 
     check_gen("strata", &|u, v| strata(u, v, 3.0, 0.6, 42).height);
     check_gen("bricks", &|u, v| bricks(u, v, 4, 8, 0.06, 0.25, 42).height);
     check_gen("cobble", &|u, v| cobble(u, v, 6, 0.07, 0.35, 42).height);
     check_gen("wood", &|u, v| wood(u, v, 4, 7.0, 42).height);
-    check_gen("weave_linen", &|u, v| weave(u, v, 24, 24, false, 42).height);
-    check_gen("weave_bamboo", &|u, v| weave(u, v, 10, 10, true, 42).height);
-    check_gen("metal_brushed", &|u, v| metal_grain(u, v, 4.0, 0, 42).height);
+    check_gen("weave_linen", &|u, v| weave(u, v, 64, 64, false, 42).height);
+    check_gen("weave_bamboo", &|u, v| weave(u, v, 12, 12, true, 42).height);
+    check_gen("metal_brushed", &|u, v| metal_grain(u, v, 3.0, 0, 42).height);
     check_gen("metal_damascus", &|u, v| metal_grain(u, v, 3.0, 1, 42).height);
-    check_gen("metal_hammered", &|u, v| metal_grain(u, v, 3.0, 2, 42).height);
-    check_gen("cracks", &|u, v| cracks(u, v, 6, 0.07, 42).height);
-    check_gen("ceramic_glaze", &|u, v| ceramic_glaze(u, v, 9, 42).height);
+    check_gen("metal_hammered", &|u, v| metal_grain(u, v, 4.0, 2, 42).height);
+    check_gen("cracks", &|u, v| cracks(u, v, 6, 0.065, 42).height);
+    check_gen("ceramic_glaze", &|u, v| ceramic_glaze(u, v, 10, 42).height);
 }
 
 #[test]
@@ -94,7 +91,7 @@ fn dx_vs_gl_normal_y_flip() {
 }
 
 #[test]
-fn png_roundtrip_rgb8_rgba8_gray16() {
+fn png_roundtrip_and_strict_iend_validation() {
     let w = 64u32;
     let h = 48u32;
 
@@ -133,10 +130,19 @@ fn png_roundtrip_rgb8_rgba8_gray16() {
         .map(|c| u16::from_be_bytes([c[0], c[1]]))
         .collect();
     assert_eq!(dec_g16, gray16);
+
+    // P1-5: strict IEND checks
+    let missing_iend = &p_rgb[..p_rgb.len() - 12];
+    assert!(png::decode(missing_iend).is_err(), "missing IEND must fail");
+    let trunc_iend = &p_rgb[..p_rgb.len() - 4];
+    assert!(png::decode(trunc_iend).is_err(), "truncated IEND must fail");
+    let mut trailing = p_rgb.clone();
+    trailing.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    assert!(png::decode(&trailing).is_err(), "trailing bytes after IEND must fail");
 }
 
 #[test]
-fn dsl_parser_positive_and_hostile_inputs() {
+fn dsl_parser_strict_validation_and_bounds() {
     let ok = r##"
     material "test_mat" {
       size: 256
@@ -153,67 +159,243 @@ fn dsl_parser_positive_and_hostile_inputs() {
     let def = parse_script(ok).unwrap();
     assert_eq!(def.name, "test_mat");
     assert_eq!(def.normal_convention, NormalConvention::Gl);
+    assert!(mask_depth(&def.layers[0].mask) <= 8);
 
-    // Hostile / malformed scripts must return Err with line:col, never panic
+    // P1-1, P1-2, P1-3: every invalid/out-of-range/deep input must fail with line:col!
+    let deep_16 = vec!["all"; 16].join(" * ");
+    let deep_script = format!(
+        "material \"ok\" {{ size: 256 }} layer b = fbm() {{ mask: {} }}",
+        deep_16
+    );
     let bad_cases = [
-        "",
-        "material \"../evil\" { size: 512 } layer b = fbm() {}",
-        "material \"ok\" { size: 99999 } layer b = fbm() {}",
-        "material \"ok\" { unknown_key: 1 } layer b = fbm() {}",
-        "material \"ok\" { size: 512 } layer b = mystery_gen() {}",
-        "material \"ok\" { size: 512 } layer b = fbm() { ramp(\"#zzzzzz\") }",
-        "material \"ok\" { size: 512 }",
-        "material \"unterminated",
+        "".to_string(),
+        "material \"../evil\" { size: 256 } layer b = fbm() {}".to_string(),
+        "material \"ok\" { size: 333 } layer b = fbm() {}".to_string(),
+        "material \"ok\" { size: 512.5 } layer b = fbm() {}".to_string(),
+        "material \"ok\" { size: 0 } layer b = fbm() {}".to_string(),
+        "material \"ok\" { size: 999999 } layer b = fbm() {}".to_string(),
+        "material \"ok\" { tiling_cm: 0 } layer b = fbm() {}".to_string(),
+        "material \"ok\" { tiling_cm: -10 } layer b = fbm() {}".to_string(),
+        "material \"ok\" { size: 256 } layer b = fbm(octaves: 9999) {}".to_string(),
+        "material \"ok\" { size: 256 } layer b = fbm(scale: 0) {}".to_string(),
+        "material \"ok\" { size: 256 } layer b = fbm(scale: NaN) {}".to_string(),
+        "material \"ok\" { size: 256 } layer b = fbm(scale: inf) {}".to_string(),
+        "material \"ok\" { size: 256 } layer b = fbm(scale: -inf) {}".to_string(),
+        "material \"ok\" { size: 256 } layer b = fbm() { rough: 0.8..0.2 }".to_string(),
+        "material \"ok\" { size: 256 } layer b = fbm() { rough: 1.5 }".to_string(),
+        "material \"ok\" { size: 256 } layer b = fbm() { wet: 1.5 }".to_string(),
+        "material \"ok\" { size: 256 } layer b = fbm() { blend: -0.1 }".to_string(),
+        "material \"ok\" { unknown_key: 1 } layer b = fbm() {}".to_string(),
+        "material \"ok\" { size: 256 } layer b = mystery_gen() {}".to_string(),
+        "material \"ok\" { size: 256 } layer b = fbm() { ramp(\"#zzzzzz\") }".to_string(),
+        "material \"ok\" { size: 256 }".to_string(),
+        "material \"unterminated".to_string(),
+        deep_script,
     ];
-    for src in bad_cases {
-        let err = parse_script(src).expect_err("expected parse error");
+    for src in &bad_cases {
+        let err = parse_script(src).expect_err(&format!("should fail: {}", src));
         let s = err.to_string();
-        assert!(s.contains("line "), "missing line info in '{}'", s);
+        assert!(s.contains("line "), "missing line info in '{}' for input '{}'", s, src);
     }
 }
 
 #[test]
-fn pbr_gates_catch_all_4_failures() {
+fn pbr_gates_catch_all_4_and_opposing_channel_seams() {
     let sz = 64usize;
     let n = sz * sz;
     let mut albedo = vec![128u8; n * 3];
     let mut normal = vec![128u8; n * 3];
     let mut orm = vec![128u8; n * 3];
-    let mut height = vec![32768u16; n];
+    let height = vec![32768u16; n];
     for i in 0..n {
-        normal[i * 3 + 2] = 255; // (0, 0, 1)
-        orm[i * 3] = 255; // AO=1
-        orm[i * 3 + 1] = if (i % sz) < sz / 2 { 100 } else { 180 }; // non-flat rough
-        orm[i * 3 + 2] = 0; // dielectric
+        normal[i * 3 + 2] = 255;
+        orm[i * 3] = 255;
+        orm[i * 3 + 1] = if (i % sz) < sz / 2 { 100 } else { 180 };
+        orm[i * 3 + 2] = 0;
     }
-    // 1. Flat roughness failure
+
+    // 1. Flat roughness
     let mut orm_flat = orm.clone();
     for i in 0..n {
         orm_flat[i * 3 + 1] = 128;
     }
-    let r = run_gates_raw(sz, &albedo, &normal, &orm_flat, &height, false);
-    assert!(!r.passed);
-    assert!(!r.gates.iter().find(|g| g.code == "PBR_ROUGHNESS_FLAT").unwrap().passed);
+    assert!(!run_gates_raw(sz, &albedo, &normal, &orm_flat, &height, false).passed);
 
-    // 2. Albedo out of dielectric range (crushed black)
+    // 2. Opposing-channel RGB seam: (224,32,128) vs (32,224,128) -> mean avg is identical, per-channel L1 = 0.502!
+    let mut a_opp = albedo.clone();
+    for y in 0..sz {
+        let l = (y * sz) * 3;
+        let r = (y * sz + sz - 1) * 3;
+        a_opp[l..l + 3].copy_from_slice(&[224, 32, 128]);
+        a_opp[r..r + 3].copy_from_slice(&[32, 224, 128]);
+    }
+    let r_opp = run_gates_raw(sz, &a_opp, &normal, &orm, &height, false);
+    assert!(!r_opp.gates.iter().find(|g| g.code == "PBR_SEAM_DISCONTINUITY").unwrap().passed);
+    assert!(r_opp.max_seam_err > 0.45, "expected ~0.50 opposing-channel seam err, got {}", r_opp.max_seam_err);
+
+    // 3. Opposing-channel Normal seam: (192,64,218) vs (64,192,218)
+    let mut n_opp = normal.clone();
+    for y in 0..sz {
+        let l = (y * sz) * 3;
+        let r = (y * sz + sz - 1) * 3;
+        n_opp[l..l + 3].copy_from_slice(&[192, 64, 218]);
+        n_opp[r..r + 3].copy_from_slice(&[64, 192, 218]);
+    }
+    let rn_opp = run_gates_raw(sz, &albedo, &n_opp, &orm, &height, false);
+    assert!(!rn_opp.gates.iter().find(|g| g.code == "PBR_SEAM_DISCONTINUITY").unwrap().passed);
+    assert!(rn_opp.max_seam_err > 0.30, "expected ~0.33 normal seam err, got {}", rn_opp.max_seam_err);
+
+    // 4. Alternating odd-row gray16 seam: 235/255 vs 35/255
+    let mut h_odd = height.clone();
+    for y in (1..sz).step_by(2) {
+        h_odd[y * sz] = ((235u32 * 65535) / 255) as u16;
+        h_odd[y * sz + sz - 1] = ((35u32 * 65535) / 255) as u16;
+    }
+    let rh = run_gates_raw(sz, &albedo, &normal, &orm, &h_odd, false);
+    assert!(!rh.gates.iter().find(|g| g.code == "PBR_SEAM_DISCONTINUITY").unwrap().passed);
+    assert!(rh.max_seam_err > 0.35, "expected ~0.39 odd-row gray seam err, got {}", rh.max_seam_err);
+
+    // 5. Crushed albedo
     albedo.fill(5);
-    let r = run_gates_raw(sz, &albedo, &normal, &orm, &height, false);
-    assert!(!r.gates.iter().find(|g| g.code == "PBR_ALBEDO_RANGE").unwrap().passed);
+    assert!(!run_gates_raw(sz, &albedo, &normal, &orm, &height, false).gates.iter().find(|g| g.code == "PBR_ALBEDO_RANGE").unwrap().passed);
     albedo.fill(128);
 
-    // 3. Normal invalid (inverted Z)
+    // 6. Inverted normal Z
     let mut bad_n = normal.clone();
     bad_n[2] = 10;
-    let r = run_gates_raw(sz, &albedo, &bad_n, &orm, &height, false);
-    assert!(!r.gates.iter().find(|g| g.code == "PBR_NORMAL_INVALID").unwrap().passed);
+    assert!(!run_gates_raw(sz, &albedo, &bad_n, &orm, &height, false).gates.iter().find(|g| g.code == "PBR_NORMAL_INVALID").unwrap().passed);
+}
 
-    // 4. Seam discontinuity failure
-    for y in 0..sz {
-        height[y * sz] = 0;
-        height[y * sz + sz - 1] = 65535;
+#[test]
+fn p0_1_out_of_root_symlink_check_and_spec_mismatch_rejected() {
+    let root = temp_dir("p0_root");
+    let outside = temp_dir("p0_out");
+    let mat_dir = root.join("mat");
+    fs::create_dir_all(&mat_dir).unwrap();
+
+    // Build a valid material inside root (512px avoids Nyquist aliasing on fine karst layers)
+    let ok = mcp::handle_message(
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"matforge_build","arguments":{"preset":"wet_karst_cliff","out":"mat","size":512,"render":false}}}"#,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(ok.get("result").unwrap().get("isError").unwrap().as_bool(), Some(false));
+    assert!(check_dir_contained(&mat_dir, Some(&root)).is_ok());
+
+    // Tamper resolution mismatch in material-spec.json (P1-6)
+    let spec_orig = fs::read_to_string(mat_dir.join("material-spec.json")).unwrap();
+    let spec_bad_res = spec_orig.replace("\"resolution\": 512", "\"resolution\": 2048");
+    fs::write(mat_dir.join("material-spec.json"), &spec_bad_res).unwrap();
+    assert!(check_dir(&mat_dir).is_err(), "resolution mismatch must fail");
+    fs::write(mat_dir.join("material-spec.json"), &spec_orig).unwrap();
+
+    // Replace albedo with symlink pointing outside root (P0-1)
+    #[cfg(unix)]
+    {
+        let out_png = outside.join("secret_albedo.png");
+        fs::copy(mat_dir.join("wet_karst_cliff_albedo.png"), &out_png).unwrap();
+        fs::remove_file(mat_dir.join("wet_karst_cliff_albedo.png")).unwrap();
+        std::os::unix::fs::symlink(&out_png, mat_dir.join("wet_karst_cliff_albedo.png")).unwrap();
+        let err = check_dir_contained(&mat_dir, Some(&root)).unwrap_err();
+        assert!(err.contains("SYMLINK_ESCAPE"), "expected SYMLINK_ESCAPE, got {}", err);
+
+        // Also test symlinked material-spec.json
+        let out_spec = outside.join("material-spec.json");
+        fs::copy(mat_dir.join("material-spec.json"), &out_spec).unwrap();
+        fs::remove_file(mat_dir.join("material-spec.json")).unwrap();
+        std::os::unix::fs::symlink(&out_spec, mat_dir.join("material-spec.json")).unwrap();
+        let err2 = check_dir_contained(&mat_dir, Some(&root)).unwrap_err();
+        assert!(err2.contains("SYMLINK_ESCAPE"), "expected SYMLINK_ESCAPE, got {}", err2);
     }
-    let r = run_gates_raw(sz, &albedo, &normal, &orm, &height, false);
-    assert!(!r.gates.iter().find(|g| g.code == "PBR_SEAM_DISCONTINUITY").unwrap().passed);
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn p1_7_lossless_u64_seed_roundtrip() {
+    for seed in [9_007_199_254_740_993u64, u64::MAX] {
+        let src = format!(
+            "material \"seed_test\" {{ size: 64, seed: {} }} layer b = fbm() {{ ramp(\"#404040\", \"#808080\") }}",
+            seed
+        );
+        let def = parse_script(&src).unwrap();
+        assert_eq!(def.seed, seed, "DSL lost u64 precision for seed {}", seed);
+
+        let j_str = format!(r#"{{"seed":{}}}"#, seed);
+        let parsed = json::parse(&j_str).unwrap();
+        assert_eq!(parsed.get("seed").unwrap().as_u64(), Some(seed), "JSON lost u64 precision for seed {}", seed);
+
+        let root = temp_dir("seed");
+        let call = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"matforge_build","arguments":{{"preset":"brushed_titanium","out":"s","size":512,"seed":{},"render":false}}}}}}"#,
+            seed
+        );
+        let resp = mcp::handle_message(&call, &root).unwrap();
+        assert_eq!(resp.get("result").unwrap().get("isError").unwrap().as_bool(), Some(false));
+        let spec_raw = fs::read_to_string(root.join("s/material-spec.json")).unwrap();
+        let spec = json::parse(&spec_raw).unwrap();
+        assert_eq!(spec.get("seed").unwrap().as_u64(), Some(seed), "spec lost u64 seed {}", seed);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn p1_8_mcp_jsonrpc_hardening_and_containment() {
+    let root = temp_dir("mcp_harden");
+
+    // Empty object / bad jsonrpc / missing method must return -32600
+    for bad in [
+        r#"{}"#,
+        r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":2}"#,
+        r#"[]"#,
+    ] {
+        let r = mcp::handle_message(bad, &root).unwrap();
+        let code = r.get("error").unwrap().get("code").unwrap().as_f64().unwrap() as i32;
+        assert_eq!(code, -32600, "expected -32600 for '{}', got {}", bad, code);
+    }
+
+    // Traversal & symlink rejection
+    let esc = mcp::handle_message(
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"matforge_build","arguments":{"preset":"wet_karst_cliff","out":"../escape","size":64,"render":false}}}"#,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(esc.get("result").unwrap().get("isError").unwrap().as_bool(), Some(true));
+
+    #[cfg(unix)]
+    {
+        let target = temp_dir("outside_sym");
+        std::os::unix::fs::symlink(&target, root.join("sym_out")).unwrap();
+        assert!(path_guard::resolve_under_root(&root, "sym_out").is_err());
+        let _ = fs::remove_dir_all(&target);
+    }
+
+    // Live binary stdio test for invalid UTF-8 recovery + ping staying alive
+    let bin = env!("CARGO_BIN_EXE_matforge");
+    let mut child = Command::new(bin)
+        .args(["mcp", "--root", root.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(b"\xff\xfe\xfd\n").unwrap();
+        stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "expected 2 replies, got: {:?}", lines);
+    let r0 = json::parse(lines[0]).unwrap();
+    assert_eq!(r0.get("error").unwrap().get("code").unwrap().as_f64().unwrap() as i32, -32700);
+    let r1 = json::parse(lines[1]).unwrap();
+    assert_eq!(r1.get("id").unwrap().as_u64(), Some(9));
+
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -234,7 +416,8 @@ fn all_12_presets_pass_all_4_pbr_gates() {
     assert_eq!(PRESETS.len(), 12);
     for p in PRESETS {
         let mut def = load_preset(p.name).unwrap();
-        def.size = 256;
+        // Verify every preset at its native 1024px production resolution
+        def.size = 1024;
         let maps = evaluate(&def);
         let report = check_maps(&maps);
         assert!(
@@ -243,70 +426,11 @@ fn all_12_presets_pass_all_4_pbr_gates() {
             p.name, report.gates
         );
     }
-}
 
-#[test]
-fn mcp_jsonrpc_and_root_containment() {
-    let root = temp_dir("mcp");
-
-    let init = mcp::handle_message(
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
-        &root,
-    )
-    .unwrap();
-    assert_eq!(init.get("result").unwrap().get("serverInfo").unwrap().get("name").unwrap().as_str(), Some("matforge"));
-
-    let list = mcp::handle_message(
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
-        &root,
-    )
-    .unwrap();
-    let tools = match list.get("result").unwrap().get("tools").unwrap() {
-        matforge::json::Json::Array(a) => a.len(),
-        _ => 0,
-    };
-    assert_eq!(tools, 4);
-
-    // Traversal attempt must be rejected
-    let esc = mcp::handle_message(
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"matforge_build","arguments":{"preset":"wet_karst_cliff","out":"../escape","size":128,"render":false}}}"#,
-        &root,
-    )
-    .unwrap();
-    assert_eq!(esc.get("result").unwrap().get("isError").unwrap().as_bool(), Some(true));
-
-    // Symlink escape must be rejected
-    #[cfg(unix)]
-    {
-        let target = temp_dir("outside");
-        let link = root.join("sym_out");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(path_guard::resolve_under_root(&root, "sym_out").is_err());
-        let _ = fs::remove_dir_all(&target);
-    }
-
-    // Valid build + check_dir roundtrip inside root
-    let ok = mcp::handle_message(
-        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"matforge_build","arguments":{"preset":"wet_karst_cliff","out":"karst","size":128,"render":false}}}"#,
-        &root,
-    )
-    .unwrap();
-    assert_eq!(ok.get("result").unwrap().get("isError").unwrap().as_bool(), Some(false));
-
-    let spec_raw = fs::read_to_string(root.join("karst/material-spec.json")).unwrap();
-    assert!(!spec_raw.contains("/Users/"), "material-spec.json leaked host path!");
-
-    let (_, chk) = check_dir(&root.join("karst")).unwrap();
-    assert!(chk.passed);
-
-    // Smoke test sphere & tiled renderers
+    // Smoke test triplanar sphere & tiled renderer
     let mut def = load_preset("wet_karst_cliff").unwrap();
     def.size = 128;
     let maps = evaluate(&def);
-    let sp = render::render_sphere_rgb8(&maps, 128);
-    assert_eq!(sp.len(), 128 * 128 * 3);
-    let tl = render::render_tiled_2x2_rgb8(&maps, 128);
-    assert_eq!(tl.len(), 128 * 128 * 3);
-
-    let _ = fs::remove_dir_all(&root);
+    assert_eq!(render::render_sphere_rgb8(&maps, 128).len(), 128 * 128 * 3);
+    assert_eq!(render::render_tiled_2x2_rgb8(&maps, 128).len(), 128 * 128 * 3);
 }

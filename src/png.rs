@@ -108,81 +108,81 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-/// Filters scanlines using adaptive Sub(1) / Up(2) / Paeth(4) selection (minimum SAD heuristic).
+/// Filters scanlines using adaptive Sub(1) / Up(2) / Paeth(4) selection (parallelized across cores).
 fn filter_scanlines(raw: &[u8], width: usize, height: usize, bpp: usize) -> Vec<u8> {
     let stride = width * bpp;
-    let mut filtered = Vec::with_capacity((stride + 1) * height);
-    let mut cand = vec![0u8; stride];
-    let mut best = vec![0u8; stride];
-    let empty = vec![0u8; stride];
+    let out_stride = stride + 1;
+    let mut filtered = vec![0u8; out_stride * height];
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(height.max(1));
+    let chunk_rows = (height + threads - 1) / threads;
 
-    for y in 0..height {
-        let row = &raw[y * stride..(y + 1) * stride];
-        let prev = if y == 0 {
-            &empty[..]
-        } else {
-            &raw[(y - 1) * stride..y * stride]
-        };
+    std::thread::scope(|scope| {
+        let chunks: Vec<&mut [u8]> = filtered.chunks_mut(chunk_rows * out_stride).collect();
+        for (ti, chunk) in chunks.into_iter().enumerate() {
+            let y_start = ti * chunk_rows;
+            scope.spawn(move || {
+                let rows = chunk.len() / out_stride;
+                let mut cand = vec![0u8; stride];
+                for ry in 0..rows {
+                    let y = y_start + ry;
+                    let row = &raw[y * stride..(y + 1) * stride];
+                    let prev = if y == 0 {
+                        None
+                    } else {
+                        Some(&raw[(y - 1) * stride..y * stride])
+                    };
+                    let dst = &mut chunk[ry * out_stride..(ry + 1) * out_stride];
 
-        let mut best_type = 0u8;
-        let mut best_sad = u64::MAX;
+                    // Filter 1: Sub (fast & very effective for PBR textures)
+                    let mut sad1 = 0u64;
+                    for i in 0..stride {
+                        let a = if i >= bpp { row[i - bpp] } else { 0 };
+                        let v = row[i].wrapping_sub(a);
+                        cand[i] = v;
+                        sad1 += (v as i8 as i32).unsigned_abs() as u64;
+                    }
+                    let mut best_type = 1u8;
+                    let mut best_sad = sad1;
+                    dst[1..].copy_from_slice(&cand);
 
-        // Filter 0: None
-        let mut sad0 = 0u64;
-        for &b in row {
-            sad0 += (b as i8 as i32).unsigned_abs() as u64;
-        }
-        if sad0 < best_sad {
-            best_sad = sad0;
-            best_type = 0;
-            best.copy_from_slice(row);
-        }
+                    // Filter 2: Up
+                    if let Some(p) = prev {
+                        let mut sad2 = 0u64;
+                        for i in 0..stride {
+                            let v = row[i].wrapping_sub(p[i]);
+                            cand[i] = v;
+                            sad2 += (v as i8 as i32).unsigned_abs() as u64;
+                        }
+                        if sad2 < best_sad {
+                            best_sad = sad2;
+                            best_type = 2;
+                            dst[1..].copy_from_slice(&cand);
+                        }
 
-        // Filter 1: Sub
-        let mut sad1 = 0u64;
-        for i in 0..stride {
-            let a = if i >= bpp { row[i - bpp] } else { 0 };
-            let v = row[i].wrapping_sub(a);
-            cand[i] = v;
-            sad1 += (v as i8 as i32).unsigned_abs() as u64;
-        }
-        if sad1 < best_sad {
-            best_sad = sad1;
-            best_type = 1;
-            best.copy_from_slice(&cand);
-        }
+                        // Filter 4: Paeth
+                        let mut sad4 = 0u64;
+                        for i in 0..stride {
+                            let a = if i >= bpp { row[i - bpp] } else { 0 };
+                            let b = p[i];
+                            let c = if i >= bpp { p[i - bpp] } else { 0 };
+                            let v = row[i].wrapping_sub(paeth(a, b, c));
+                            cand[i] = v;
+                            sad4 += (v as i8 as i32).unsigned_abs() as u64;
+                        }
+                        if sad4 < best_sad {
+                            best_type = 4;
+                            dst[1..].copy_from_slice(&cand);
+                        }
+                    }
 
-        // Filter 2: Up
-        let mut sad2 = 0u64;
-        for i in 0..stride {
-            let v = row[i].wrapping_sub(prev[i]);
-            cand[i] = v;
-            sad2 += (v as i8 as i32).unsigned_abs() as u64;
+                    dst[0] = best_type;
+                }
+            });
         }
-        if sad2 < best_sad {
-            best_sad = sad2;
-            best_type = 2;
-            best.copy_from_slice(&cand);
-        }
-
-        // Filter 4: Paeth
-        let mut sad4 = 0u64;
-        for i in 0..stride {
-            let a = if i >= bpp { row[i - bpp] } else { 0 };
-            let b = prev[i];
-            let c = if i >= bpp { prev[i - bpp] } else { 0 };
-            let v = row[i].wrapping_sub(paeth(a, b, c));
-            cand[i] = v;
-            sad4 += (v as i8 as i32).unsigned_abs() as u64;
-        }
-        if sad4 < best_sad {
-            best_type = 4;
-            best.copy_from_slice(&cand);
-        }
-
-        filtered.push(best_type);
-        filtered.extend_from_slice(&best);
-    }
+    });
 
     filtered
 }
@@ -718,8 +718,12 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedPng, PngError> {
     let mut color_type_byte = 0u8;
     let mut idat = Vec::new();
     let mut saw_ihdr = false;
+    let mut saw_iend = false;
 
-    while pos + 8 <= bytes.len() {
+    while pos < bytes.len() {
+        if pos + 8 > bytes.len() {
+            return Err(PngError("truncated PNG chunk header".into()));
+        }
         let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
             as usize;
         let ctype = &bytes[pos + 4..pos + 8];
@@ -757,10 +761,27 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedPng, PngError> {
                 saw_ihdr = true;
             }
             b"IDAT" => idat.extend_from_slice(chunk_data),
-            b"IEND" => break,
+            b"IEND" => {
+                if len != 0 || expected_crc != 0xAE42_6082 {
+                    return Err(PngError("invalid IEND chunk".into()));
+                }
+                if data_end + 4 != bytes.len() {
+                    return Err(PngError("trailing bytes after IEND chunk".into()));
+                }
+                saw_iend = true;
+                pos = data_end + 4;
+                break;
+            }
             _ => {}
         }
         pos = data_end + 4;
+    }
+
+    if !saw_iend {
+        return Err(PngError("missing required IEND chunk".into()));
+    }
+    if pos != bytes.len() {
+        return Err(PngError("trailing bytes after PNG stream".into()));
     }
 
     if !saw_ihdr || width == 0 || height == 0 {

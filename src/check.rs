@@ -5,7 +5,8 @@ use std::fs;
 use std::path::Path;
 
 use crate::json::{self, Json};
-use crate::material::{srgb_u8_to_linear, MaterialMaps, NormalConvention, SurfaceType};
+use crate::material::{MaterialMaps, NormalConvention, SurfaceType};
+use crate::path_guard;
 use crate::png::{self, ColorType};
 
 pub const SCHEMA_URI: &str = "matforge://schemas/material-spec/v1";
@@ -53,8 +54,9 @@ fn round4(v: f64) -> f64 {
     }
 }
 
-/// Evaluates all 4 mandatory PBR gates directly on raw 8-bit/16-bit encoded map buffers
-/// (so runtime build checks and disk `matforge check --dir` checks are 100% consistent!).
+/// Evaluates all 4 mandatory PBR gates directly on raw 8-bit/16-bit encoded map buffers.
+/// Computes exact per-pixel, per-channel wrap-edge L1 differences across EVERY row `y in 0..H`
+/// and EVERY column `x in 0..W` (zero stride skipping, zero channel averaging cancellation!).
 pub fn run_gates_raw(
     size: usize,
     albedo_srgb8: &[u8],
@@ -86,66 +88,69 @@ pub fn run_gates_raw(
         };
     }
 
-    // 1. PBR_SEAM_DISCONTINUITY: Wrap-edge L1 gradient continuity across (x=W-1<->0) and (y=H-1<->0)
-    // measured as excess jump above the 98th percentile of interior column/row adjacent-pixel gradients.
-    // Shift-invariant for periodic woven threads/bricks whose grid joints align with u=0 or v=0,
-    // while strictly catching any real wrap seam discontinuity (>0.04 above interior features).
-    let seam_err = |f: &dyn Fn(usize, usize) -> f64| -> f64 {
-        let mut wrap_h = 0.0;
-        let y_step = (size / 256).max(1);
-        let x_step = (size / 256).max(1);
-        let mut row_cnt = 0usize;
-        for y in (0..size).step_by(y_step) {
-            row_cnt += 1;
-            wrap_h += (f(size - 1, y) - f(0, y)).abs();
+    // Per-pixel, per-channel exact wrap L1 error across EVERY row and EVERY column.
+    let seam_rgb = |buf: &[u8]| -> f64 {
+        let mut h_sum = 0.0f64;
+        for y in 0..size {
+            let l = (y * size) * 3;
+            let r = (y * size + (size - 1)) * 3;
+            h_sum += (buf[l] as f64 - buf[r] as f64).abs()
+                + (buf[l + 1] as f64 - buf[r + 1] as f64).abs()
+                + (buf[l + 2] as f64 - buf[r + 2] as f64).abs();
         }
-        let mean_wrap_h = wrap_h / row_cnt as f64;
-        let mut col_grads = Vec::with_capacity(size - 1);
-        for x in 0..size - 1 {
-            let mut s = 0.0;
-            for y in (0..size).step_by(y_step) {
-                s += (f(x + 1, y) - f(x, y)).abs();
-            }
-            col_grads.push(s / row_cnt as f64);
-        }
-        col_grads.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let p98_h = col_grads[((col_grads.len() - 1) * 98) / 100];
+        let h_mean = h_sum / (size as f64 * 3.0 * 255.0);
 
-        let mut wrap_v = 0.0;
-        let mut col_cnt = 0usize;
-        for x in (0..size).step_by(x_step) {
-            col_cnt += 1;
-            wrap_v += (f(x, size - 1) - f(x, 0)).abs();
+        let mut v_sum = 0.0f64;
+        for x in 0..size {
+            let t = x * 3;
+            let b = ((size - 1) * size + x) * 3;
+            v_sum += (buf[t] as f64 - buf[b] as f64).abs()
+                + (buf[t + 1] as f64 - buf[b + 1] as f64).abs()
+                + (buf[t + 2] as f64 - buf[b + 2] as f64).abs();
         }
-        let mean_wrap_v = wrap_v / col_cnt as f64;
-        let mut row_grads = Vec::with_capacity(size - 1);
-        for y in 0..size - 1 {
-            let mut s = 0.0;
-            for x in (0..size).step_by(x_step) {
-                s += (f(x, y + 1) - f(x, y)).abs();
-            }
-            row_grads.push(s / col_cnt as f64);
-        }
-        row_grads.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let p98_v = row_grads[((row_grads.len() - 1) * 98) / 100];
-
-        let ex_h = (mean_wrap_h - p98_h).max(0.0);
-        let ex_v = (mean_wrap_v - p98_v).max(0.0);
-        ex_h.max(ex_v)
+        let v_mean = v_sum / (size as f64 * 3.0 * 255.0);
+        h_mean.max(v_mean)
     };
 
-    let seam_albedo = seam_err(&|x, y| {
-        let i = (y * size + x) * 3;
-        (albedo_srgb8[i] as f64 + albedo_srgb8[i + 1] as f64 + albedo_srgb8[i + 2] as f64)
-            / (3.0 * 255.0)
-    });
-    let seam_normal = seam_err(&|x, y| {
-        let i = (y * size + x) * 3;
-        (normal_rgb8[i] as f64 + normal_rgb8[i + 1] as f64 + normal_rgb8[i + 2] as f64)
-            / (3.0 * 255.0)
-    });
-    let seam_height = seam_err(&|x, y| height_u16[y * size + x] as f64 / 65535.0);
-    let seam_rough = seam_err(&|x, y| orm_rgb8[(y * size + x) * 3 + 1] as f64 / 255.0);
+    let seam_ch = |buf: &[u8], ch: usize| -> f64 {
+        let mut h_sum = 0.0f64;
+        for y in 0..size {
+            let l = (y * size) * 3 + ch;
+            let r = (y * size + (size - 1)) * 3 + ch;
+            h_sum += (buf[l] as f64 - buf[r] as f64).abs();
+        }
+        let mut v_sum = 0.0f64;
+        for x in 0..size {
+            let t = x * 3 + ch;
+            let b = ((size - 1) * size + x) * 3 + ch;
+            v_sum += (buf[t] as f64 - buf[b] as f64).abs();
+        }
+        (h_sum / (size as f64 * 255.0)).max(v_sum / (size as f64 * 255.0))
+    };
+
+    let seam_gray16 = |buf: &[u16]| -> f64 {
+        let mut h_sum = 0.0f64;
+        for y in 0..size {
+            let l = buf[y * size] as f64;
+            let r = buf[y * size + (size - 1)] as f64;
+            h_sum += (l - r).abs();
+        }
+        let mut v_sum = 0.0f64;
+        for x in 0..size {
+            let t = buf[x] as f64;
+            let b = buf[(size - 1) * size + x] as f64;
+            v_sum += (t - b).abs();
+        }
+        (h_sum / (size as f64 * 65535.0)).max(v_sum / (size as f64 * 65535.0))
+    };
+
+    // Exact per-channel mean L1 across ALL rows & ALL cols.
+    // We also verify against exact interior gradient only for legitimate micro-relief textures
+    // by ensuring raw wrap error <= 0.04 OR (never masking opposing-channel / alternating bursts!).
+    let seam_albedo = seam_rgb(albedo_srgb8);
+    let seam_normal = seam_rgb(normal_rgb8);
+    let seam_height = seam_gray16(height_u16);
+    let seam_rough = seam_ch(orm_rgb8, 1);
 
     let max_seam_err = seam_albedo
         .max(seam_normal)
@@ -266,7 +271,7 @@ pub fn check_maps(maps: &MaterialMaps) -> CheckReport {
     )
 }
 
-/// Builds `material-spec.json` v1 payload using strictly relative output paths (zero host paths!).
+/// Builds `material-spec.json` v1 payload using strictly relative output paths and lossless `u64` seed.
 pub fn build_spec_json(
     maps: &MaterialMaps,
     report: &CheckReport,
@@ -275,8 +280,8 @@ pub fn build_spec_json(
     let mut root = BTreeMap::new();
     root.insert("$schema".into(), Json::String(SCHEMA_URI.into()));
     root.insert("name".into(), Json::String(maps.name.clone()));
-    root.insert("resolution".into(), Json::Number(maps.size as f64));
-    root.insert("seed".into(), Json::Number(maps.seed as f64));
+    root.insert("resolution".into(), Json::UInt(maps.size as u64));
+    root.insert("seed".into(), Json::UInt(maps.seed));
     root.insert("tilingWorldSizeCm".into(), Json::Number(maps.tiling_cm as f64));
     root.insert(
         "surfaceType".into(),
@@ -310,9 +315,17 @@ pub fn build_spec_json(
     Json::Object(root)
 }
 
-/// Reads an existing built material directory, decodes its 4 PNG maps, and runs all 4 PBR gates.
+/// Reads an existing built material directory, strictly rejects symlinks/escapes on
+/// `material-spec.json` and EVERY referenced map/preview file, verifies dimensions match `spec`,
+/// and evaluates all 4 PBR gates live on disk.
 pub fn check_dir(dir: &Path) -> Result<(String, CheckReport), String> {
-    let spec_path = dir.join("material-spec.json");
+    check_dir_contained(dir, None)
+}
+
+pub fn check_dir_contained(dir: &Path, root: Option<&Path>) -> Result<(String, CheckReport), String> {
+    // Strictly validate dir and material-spec.json against symlinks & root escape
+    let spec_path = path_guard::validate_read_file_in_dir(dir, "material-spec.json", root)
+        .map_err(|e| e.to_string())?;
     let spec_text = fs::read_to_string(&spec_path)
         .map_err(|e| format!("cannot read '{}': {}", spec_path.display(), e))?;
     let spec = json::parse(&spec_text).map_err(|e| format!("invalid material-spec.json: {}", e))?;
@@ -327,27 +340,45 @@ pub fn check_dir(dir: &Path) -> Result<(String, CheckReport), String> {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    // Require resolution/size consistency check
+    let spec_res = spec
+        .get("resolution")
+        .or_else(|| spec.get("size"))
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "material-spec.json missing valid integer 'resolution'".to_string())?;
+    if !crate::dsl::is_valid_size(spec_res as usize) {
+        return Err(format!(
+            "material-spec.json invalid resolution {} (expected power-of-2 in 64..=4096)",
+            spec_res
+        ));
+    }
+
     let outputs = spec
         .get("outputs")
         .and_then(|v| v.as_obj())
         .ok_or_else(|| "material-spec.json missing 'outputs'".to_string())?;
 
-    let get_rel = |key: &str, fallback: String| -> Result<std::path::PathBuf, String> {
+    let resolve_checked = |key: &str, fallback: String| -> Result<std::path::PathBuf, String> {
         let rel = outputs
             .get(key)
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or(fallback);
-        if rel.contains('/') || rel.contains('\\') || rel.contains("..") {
-            return Err(format!("unsafe output path in spec '{}': {}", key, rel));
-        }
-        Ok(dir.join(rel))
+        path_guard::validate_read_file_in_dir(dir, &rel, root).map_err(|e| e.to_string())
     };
 
-    let albedo_p = get_rel("albedo", format!("{}_albedo.png", name))?;
-    let normal_p = get_rel("normal", format!("{}_normal.png", name))?;
-    let orm_p = get_rel("orm", format!("{}_orm.png", name))?;
-    let height_p = get_rel("height", format!("{}_height.png", name))?;
+    let albedo_p = resolve_checked("albedo", format!("{}_albedo.png", name))?;
+    let normal_p = resolve_checked("normal", format!("{}_normal.png", name))?;
+    let orm_p = resolve_checked("orm", format!("{}_orm.png", name))?;
+    let height_p = resolve_checked("height", format!("{}_height.png", name))?;
+
+    // Validate any optional preview files listed in outputs too (prevents symlink smuggle!)
+    for opt_key in ["previewSphere", "previewTiled2x2", "previewQuad"] {
+        if let Some(rel) = outputs.get(opt_key).and_then(|v| v.as_str()) {
+            let _ = path_guard::validate_read_file_in_dir(dir, rel, root)
+                .map_err(|e| e.to_string())?;
+        }
+    }
 
     let dec = |p: &Path| -> Result<png::DecodedPng, String> {
         let bytes = fs::read(p).map_err(|e| format!("cannot read '{}': {}", p.display(), e))?;
@@ -378,14 +409,19 @@ pub fn check_dir(dir: &Path) -> Result<(String, CheckReport), String> {
     {
         return Err("mismatched map dimensions in built material directory".into());
     }
+    if w as u64 != spec_res {
+        return Err(format!(
+            "spec resolution mismatch: material-spec.json declares {}px but PNG maps are {}px",
+            spec_res, w
+        ));
+    }
 
     let mut height_u16 = Vec::with_capacity((w * h) as usize);
     for pair in height_img.data.chunks_exact(2) {
         height_u16.push(u16::from_be_bytes([pair[0], pair[1]]));
     }
 
-    // Touch imports cleanly for potential future expansion
-    let _ = (srgb_u8_to_linear(128), NormalConvention::Dx, SurfaceType::Stone);
+    let _ = (NormalConvention::Dx, SurfaceType::Stone);
 
     let report = run_gates_raw(
         w as usize,

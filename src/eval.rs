@@ -1,11 +1,11 @@
 //! Multi-threaded deterministic evaluator turning a `MaterialDef` into full `MaterialMaps`.
 
-use crate::dsl::{DriveChannel, Generator, MaskExpr, MaterialDef};
+use crate::dsl::{DriveChannel, Generator, MaskExpr, MaterialDef, MAX_MASK_DEPTH};
 use crate::material::{lerp, lerp3, sample_ramp, smoothstep, MaterialMaps};
 use crate::math::noise::{hash_u64, torus_fbm, torus_ridged_fbm, torus_voronoi, torus_warp};
 use crate::math::patterns::{
-    bricks, ceramic_glaze, cobble, compute_ao_cavity, compute_normals, cracks, metal_grain, strata,
-    weave, wood, PatternOutput,
+    bricks, ceramic_glaze, cobble, compute_ao_cavity, compute_cavity_fast, compute_normals,
+    cracks, metal_grain, strata, weave, wood, PatternOutput,
 };
 
 fn eval_generator(g: &Generator, u: f32, v: f32, seed: u64) -> PatternOutput {
@@ -72,6 +72,7 @@ fn eval_generator(g: &Generator, u: f32, v: f32, seed: u64) -> PatternOutput {
 #[allow(clippy::too_many_arguments)]
 fn eval_mask(
     expr: &MaskExpr,
+    depth: usize,
     u: f32,
     v: f32,
     h: f32,
@@ -83,6 +84,9 @@ fn eval_mask(
     accent: f32,
     seed: u64,
 ) -> f32 {
+    if depth > MAX_MASK_DEPTH {
+        return 0.0;
+    }
     match expr {
         MaskExpr::All => 1.0,
         MaskExpr::SelfMask => self_mask,
@@ -93,17 +97,38 @@ fn eval_mask(
         MaskExpr::Slope(lo, hi) => smoothstep(*lo, *hi, slope),
         MaskExpr::Ao(lo, hi) => smoothstep(*lo, *hi, ao),
         MaskExpr::Noise { scale, lo, hi } => {
-            let n = torus_fbm(u, v, *scale, *scale, 4, hash_u64(seed ^ 0xA1A1));
+            let n = torus_fbm(u, v, *scale, *scale, 3, hash_u64(seed ^ 0xA1A1));
             smoothstep(*lo, *hi, n)
         }
         MaskExpr::Invert(inner) => {
-            1.0 - eval_mask(inner, u, v, h, cav, slope, ao, base_mask, self_mask, accent, seed)
+            1.0 - eval_mask(inner, depth + 1, u, v, h, cav, slope, ao, base_mask, self_mask, accent, seed)
         }
         MaskExpr::Mul(a, b) => {
-            let ma = eval_mask(a, u, v, h, cav, slope, ao, base_mask, self_mask, accent, seed);
-            let mb = eval_mask(b, u, v, h, cav, slope, ao, base_mask, self_mask, accent, seed);
+            let ma = eval_mask(a, depth + 1, u, v, h, cav, slope, ao, base_mask, self_mask, accent, seed);
+            if ma <= 0.0001 {
+                return 0.0;
+            }
+            let mb = eval_mask(b, depth + 1, u, v, h, cav, slope, ao, base_mask, self_mask, accent, seed);
             (ma * mb).clamp(0.0, 1.0)
         }
+    }
+}
+
+fn mask_uses_slope(expr: &MaskExpr) -> bool {
+    match expr {
+        MaskExpr::Slope(_, _) => true,
+        MaskExpr::Invert(inner) => mask_uses_slope(inner),
+        MaskExpr::Mul(a, b) => mask_uses_slope(a) || mask_uses_slope(b),
+        _ => false,
+    }
+}
+
+fn mask_uses_ao(expr: &MaskExpr) -> bool {
+    match expr {
+        MaskExpr::Ao(_, _) => true,
+        MaskExpr::Invert(inner) => mask_uses_ao(inner),
+        MaskExpr::Mul(a, b) => mask_uses_ao(a) || mask_uses_ao(b),
+        _ => false,
     }
 }
 
@@ -193,11 +218,25 @@ pub fn evaluate(def: &MaterialDef) -> MaterialMaps {
         }
     });
 
-    // Compute initial AO & cavity from base layer for accurate mask placement on subsequent layers
-    let (mut ao, mut cavity) = compute_ao_cavity(&height, size, def.ao_strength);
-    let mut normals = compute_normals(&height, size, def.normal_strength, def.normal_convention);
+    // Use fast cavity map for intermediate masks; compute full multi-radius AO & normals ONCE at the end!
+    let mut cavity = compute_cavity_fast(&height, size);
+    let ao_dummy = vec![1.0f32; total];
+    let n_dummy: Vec<[f32; 3]> = Vec::new();
+    let needs_normals = def.layers.iter().skip(1).any(|l| mask_uses_slope(&l.mask));
+    let mut opt_normals = if needs_normals {
+        compute_normals(&height, size, def.normal_strength, def.normal_convention)
+    } else {
+        n_dummy
+    };
+    let needs_ao = def.layers.iter().skip(1).any(|l| mask_uses_ao(&l.mask));
+    let mut opt_ao = if needs_ao {
+        compute_ao_cavity(&height, size, def.ao_strength).0
+    } else {
+        ao_dummy
+    };
 
     // Subsequent layers
+    let num_layers = def.layers.len();
     for (li, layer) in def.layers.iter().enumerate().skip(1) {
         let lseed = hash_u64(
             def.seed
@@ -206,9 +245,10 @@ pub fn evaluate(def: &MaterialDef) -> MaterialMaps {
         );
         let h_ref = &height;
         let cav_ref = &cavity;
-        let ao_ref = &ao;
+        let ao_ref = &opt_ao;
         let bm_ref = &base_mask;
-        let n_ref = &normals;
+        let n_ref = &opt_normals;
+        let has_n = !n_ref.is_empty();
 
         let mut next_height = height.clone();
 
@@ -236,13 +276,17 @@ pub fn evaluate(def: &MaterialDef) -> MaterialMaps {
                             let gidx = y * size + x;
                             let lidx = ry * size + x;
 
-                            let p = eval_generator(&layer.generator, u, v, lseed);
                             let h0 = h_ref[gidx];
-                            let n0 = n_ref[gidx];
-                            let slope = (1.0 - n0[2].clamp(0.0, 1.0)) * 2.5;
+                            let slope = if has_n {
+                                (1.0 - n_ref[gidx][2].clamp(0.0, 1.0)) * 2.5
+                            } else {
+                                0.0
+                            };
 
+                            let p = eval_generator(&layer.generator, u, v, lseed);
                             let m_raw = eval_mask(
                                 &layer.mask,
+                                0,
                                 u,
                                 v,
                                 h0,
@@ -275,7 +319,7 @@ pub fn evaluate(def: &MaterialDef) -> MaterialMaps {
 
                             if layer.wet > 0.001 {
                                 let wm = layer.wet * (1.0 - h0 * 0.5).clamp(0.0, 1.0);
-                                let dark = 1.0 - wm * (1.0 - l_metal) * 0.42;
+                                let dark = 1.0 - wm * (1.0 - l_metal) * 0.38;
                                 l_col = [l_col[0] * dark, l_col[1] * dark, l_col[2] * dark];
                                 l_rough = lerp(l_rough, 0.09, wm * 0.88);
                             }
@@ -298,14 +342,20 @@ pub fn evaluate(def: &MaterialDef) -> MaterialMaps {
         });
 
         height = next_height;
-        // Refresh AO/cavity/normal if this layer materially changed the heightfield
-        if layer.height_blend > 0.01 || layer.height_offset.abs() > 0.001 {
-            let (new_ao, new_cav) = compute_ao_cavity(&height, size, def.ao_strength);
-            ao = new_ao;
-            cavity = new_cav;
-            normals = compute_normals(&height, size, def.normal_strength, def.normal_convention);
+        if li + 1 < num_layers && (layer.height_blend > 0.01 || layer.height_offset.abs() > 0.001) {
+            cavity = compute_cavity_fast(&height, size);
+            if needs_normals {
+                opt_normals = compute_normals(&height, size, def.normal_strength, def.normal_convention);
+            }
+            if needs_ao {
+                opt_ao = compute_ao_cavity(&height, size, def.ao_strength).0;
+            }
         }
     }
+
+    // Final crisp AO & normal bake (single pass!)
+    let (ao, _) = compute_ao_cavity(&height, size, def.ao_strength);
+    let normals = compute_normals(&height, size, def.normal_strength, def.normal_convention);
 
     // Subtle physical cavity darkening so recessed cracks & mortar feel genuinely deep
     for i in 0..total {

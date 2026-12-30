@@ -1,12 +1,12 @@
 //! Publication-grade pure-Rust CPU Cook-Torrance GGX studio PBR renderer.
 //! Features:
-//! - GGX NDF + Smith-GGX Geometry + Schlick Fresnel + multi-scatter energy compensation
-//! - Analytical 3-point procedural studio HDRI environment (warm softbox key, cool sky fill, crisp rim, studio sweep floor)
-//! - Roughness-aware split-sum environment reflection + hemisphere diffuse irradiance
-//! - Parallax / relief self-shadowed displacement mapping on sphere & tiled panel
-//! - Soft grounded contact shadow on dark slate studio backdrop
-//! - ACES Filmic tone mapping + sRGB gamma + 2x2 SSAA
-//! - Built-in crisp 5x7 bitmap font for `preview-quad.png` and `gallery-12.png`
+//! - Triplanar sphere projection with world-space normal blending (ZERO polar pinching!)
+//! - 4x4 rotated-grid supersampling AA (razor-smooth silhouettes & speculars!)
+//! - GGX NDF + Smith-GGX Geometry + Schlick Fresnel + Karis EnvBRDFApprox + Lagarde spec occlusion
+//! - Photographic 3-point procedural studio HDRI with crisp softbox strips & dark horizon band
+//! - Upper-hemisphere Fresnel rim + grounded contact shadow (zero bottom glow halo!)
+//! - ACES Filmic tone mapping + sRGB gamma
+//! - Modern anti-aliased SDF capsule-stroke geometric sans-serif typography (no pixel BIOS font!)
 
 use std::f32::consts::PI;
 
@@ -41,15 +41,6 @@ fn dot(a: Vec3, b: Vec3) -> f32 {
 }
 
 #[inline]
-fn cross(a: Vec3, b: Vec3) -> Vec3 {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
 fn normalize(a: Vec3) -> Vec3 {
     let l = dot(a, a).sqrt();
     if l < 1e-8 {
@@ -66,7 +57,11 @@ fn reflect(i: Vec3, n: Vec3) -> Vec3 {
 
 #[inline]
 fn lerp_v(a: Vec3, b: Vec3, t: f32) -> Vec3 {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
 }
 
 #[inline]
@@ -95,7 +90,6 @@ fn to_srgb_u8(linear: Vec3) -> [u8; 3] {
     ]
 }
 
-// --- Cook-Torrance GGX PBR primitives ---
 #[inline]
 fn ggx_d(ndh: f32, alpha: f32) -> f32 {
     let a2 = alpha * alpha;
@@ -129,66 +123,63 @@ fn fresnel_schlick_roughness(cos_t: f32, f0: Vec3, roughness: f32) -> Vec3 {
     ]
 }
 
-/// Procedural studio HDRI environment map with dramatic softbox strips & cool sky fill.
-/// Roughness widens the softbox lobes analytically for smooth, noise-free reflections!
+/// Photographic procedural studio HDRI with crisp softbox strips & dark horizon contrast band.
 fn sample_studio_env(dir: Vec3, roughness: f32) -> Vec3 {
     let d = normalize(dir);
     let r = roughness.clamp(0.0, 1.0);
-    let blur = 0.03 + r * r * 0.65;
+    let blur = 0.025 + r * r * 0.62;
 
-    // Base studio cyclorama: deep cool slate horizon to soft upper studio dome
-    let up = d[1] * 0.5 + 0.5;
-    let floor_col: Vec3 = [0.045, 0.050, 0.060];
-    let horizon_col: Vec3 = [0.16, 0.19, 0.24];
-    let zenith_col: Vec3 = [0.28, 0.34, 0.44];
+    let floor_col: Vec3 = [0.032, 0.036, 0.044];
+    let horizon_col: Vec3 = [0.14, 0.17, 0.21];
+    let zenith_col: Vec3 = [0.24, 0.30, 0.39];
     let mut env = if d[1] < 0.0 {
-        lerp_v(horizon_col, floor_col, smooth(0.0, 0.55, -d[1]))
+        lerp_v(horizon_col, floor_col, smooth(0.0, 0.48, -d[1]))
     } else {
         lerp_v(horizon_col, zenith_col, smooth(0.0, 0.85, d[1]))
     };
 
-    // Subtle dark reflection band near horizon for crisp metallic contrast
-    let eq_band = (-(d[1] + 0.04).powi(2) / (0.015 + blur * 0.25)).exp();
-    env = mul(env, 1.0 - eq_band * (1.0 - r * 0.7) * 0.68);
+    // Dark studio cyclorama horizon reflection band for unmistakable metallic depth
+    let eq_band = (-(d[1] + 0.06).powi(2) / (0.014 + blur * 0.22)).exp();
+    env = mul(env, 1.0 - eq_band * (1.0 - r * 0.72) * 0.74);
 
-    // 1. Primary warm overhead-left studio softbox strip
-    let key_dir = normalize([-0.58, 0.62, 0.52]);
+    // 1. Primary warm overhead-left rectangular softbox
+    let key_dir = normalize([-0.54, 0.64, 0.54]);
     let key_ang = dot(d, key_dir);
-    let key_sharp = smooth(0.72 - blur * 0.85, 0.93 + blur * 0.05, key_ang);
-    let key_core = smooth(0.89 - blur * 0.42, 0.988, key_ang);
+    let key_soft = smooth(0.70 - blur * 0.85, 0.94 + blur * 0.05, key_ang);
+    let key_core = smooth(0.90 - blur * 0.42, 0.990, key_ang);
     let warm: Vec3 = [1.0, 0.93, 0.82];
-    let key_gain = 1.0 / (1.0 + r * r * 2.4);
-    env = add(env, mul(warm, (key_sharp * 1.45 + key_core * 2.8) * key_gain));
+    let key_gain = 1.0 / (1.0 + r * r * 2.2);
+    env = add(env, mul(warm, (key_soft * 1.65 + key_core * 3.4) * key_gain));
 
-    // 2. Crisp right cool fill softbox (elongated vertical reflection bar)
-    let fill_dir = normalize([0.78, 0.28, 0.55]);
-    let fill_ang = dot(d, fill_dir);
-    let fill_lobe = smooth(0.62 - blur * 0.78, 0.94, fill_ang);
-    let cool: Vec3 = [0.72, 0.84, 1.0];
-    env = add(env, mul(cool, fill_lobe * 0.95 / (1.0 + r * r * 1.8)));
+    // 2. Crisp cool right vertical strip softbox
+    let fill_dir = normalize([0.78, 0.26, 0.56]);
+    let fill_lobe = smooth(0.66 - blur * 0.78, 0.95, dot(d, fill_dir));
+    env = add(env, mul([0.72, 0.85, 1.0], fill_lobe * 1.15 / (1.0 + r * r * 1.7)));
 
-    // 3. Overhead narrow strip highlight (gorgeous on brushed metal & wet glaze!)
-    let top_dir = normalize([0.12, 0.94, -0.30]);
-    let top_lobe = smooth(0.78 - blur * 0.82, 0.97, dot(d, top_dir));
-    env = add(env, mul([0.96, 0.97, 1.0], top_lobe * 1.65 / (1.0 + r * r * 2.0)));
+    // 3. Narrow overhead studio strip (sleek reflection across Damascus/titanium/glaze!)
+    let top_dir = normalize([0.14, 0.95, -0.26]);
+    let top_lobe = smooth(0.80 - blur * 0.82, 0.975, dot(d, top_dir));
+    env = add(env, mul([0.97, 0.98, 1.0], top_lobe * 1.9 / (1.0 + r * r * 1.9)));
 
-    // 4. Crisp rim backlight
-    let rim_dir = normalize([0.48, 0.42, -0.76]);
-    let rim_lobe = smooth(0.74 - blur * 0.75, 0.95, dot(d, rim_dir));
-    env = add(env, mul([0.90, 0.94, 1.0], rim_lobe * 1.35 / (1.0 + r * r * 1.6)));
+    // 4. Crisp upper-back rim softbox
+    let rim_dir = normalize([0.46, 0.52, -0.72]);
+    let rim_lobe = smooth(0.76 - blur * 0.74, 0.96, dot(d, rim_dir));
+    env = add(env, mul([0.90, 0.94, 1.0], rim_lobe * 1.45 / (1.0 + r * r * 1.6)));
 
-    let _ = up;
     env
 }
 
 fn sample_irradiance(n: Vec3) -> Vec3 {
     let up = (n[1] * 0.5 + 0.5).clamp(0.0, 1.0);
-    let base = lerp_v([0.07, 0.08, 0.10], [0.28, 0.30, 0.35], up);
-    let warm_side = (dot(n, normalize([-0.6, 0.5, 0.6]))).max(0.0);
-    let cool_side = (dot(n, normalize([0.75, 0.25, 0.5]))).max(0.0);
+    let base = lerp_v([0.055, 0.062, 0.078], [0.27, 0.30, 0.35], up);
+    let warm_side = dot(n, normalize([-0.6, 0.5, 0.6])).max(0.0);
+    let cool_side = dot(n, normalize([0.75, 0.25, 0.5])).max(0.0);
     add(
         base,
-        add(mul([0.36, 0.32, 0.26], warm_side), mul([0.14, 0.19, 0.26], cool_side)),
+        add(
+            mul([0.36, 0.32, 0.26], warm_side),
+            mul([0.14, 0.19, 0.27], cool_side),
+        ),
     )
 }
 
@@ -209,11 +200,10 @@ fn shade_pbr(
     let f0 = lerp_v([0.04, 0.04, 0.04], albedo, m);
     let k_direct = ((r + 1.0) * (r + 1.0)) / 8.0;
 
-    // 3 analytic studio lights
     let lights: [(Vec3, Vec3); 3] = [
-        (normalize([-0.55, 0.60, 0.58]), [2.85, 2.66, 2.40]), // warm key
-        (normalize([0.74, 0.28, 0.61]), [0.78, 0.92, 1.15]),  // cool fill
-        (normalize([0.38, 0.48, -0.79]), [1.55, 1.62, 1.82]), // crisp rim
+        (normalize([-0.55, 0.60, 0.58]), [2.95, 2.76, 2.48]),
+        (normalize([0.74, 0.28, 0.61]), [0.80, 0.95, 1.18]),
+        (normalize([0.38, 0.56, -0.73]), [1.55, 1.62, 1.84]),
     ];
 
     let mut direct = [0.0f32; 3];
@@ -230,8 +220,7 @@ fn shade_pbr(
         let g = smith_g1(ndv, k_direct) * smith_g1(ndl, k_direct);
         let f = fresnel_schlick(vdh, f0);
 
-        // Multi-scatter energy boost for rough conductors
-        let ms_boost = 1.0 + (1.0 - (1.0 - r).max(0.0)) * 0.20 * m;
+        let ms_boost = 1.0 + (1.0 - (1.0 - r).max(0.0)) * 0.22 * m;
         let spec = mul(f, (d * g * ms_boost) / (4.0 * ndv * ndl).max(1e-5));
 
         let kd = mul([1.0 - f[0], 1.0 - f[1], 1.0 - f[2]], 1.0 - m);
@@ -240,13 +229,18 @@ fn shade_pbr(
         direct = add(direct, mul(mul3(add(diff, spec), *l_col), ndl));
     }
 
-    // Specular & diffuse studio IBL (true Brian Karis EnvBRDFApprox)
     let refl = reflect(mul(v, -1.0), n);
     let env_spec = sample_studio_env(refl, r);
     let f_ibl = fresnel_schlick_roughness(ndv, f0, r);
+    // True Brian Karis EnvBRDFApprox
     let c0 = [-1.0f32, -0.0275, -0.572, 0.022];
     let c1 = [1.0f32, 0.0425, 1.04, -0.04];
-    let r_v = [r * c0[0] + c1[0], r * c0[1] + c1[1], r * c0[2] + c1[2], r * c0[3] + c1[3]];
+    let r_v = [
+        r * c0[0] + c1[0],
+        r * c0[1] + c1[1],
+        r * c0[2] + c1[2],
+        r * c0[3] + c1[3],
+    ];
     let a004 = r_v[0].min((-9.28 * ndv).exp2()) * r_v[0] + r_v[1];
     let ab_x = (-1.04 * a004 + r_v[2]).clamp(0.0, 1.0);
     let ab_y = (1.04 * a004 + r_v[3]).clamp(0.0, 1.0);
@@ -256,18 +250,15 @@ fn shade_pbr(
         (f_ibl[2] * ab_x + ab_y).clamp(0.0, 1.0),
     ];
 
-    // Lagarde specular occlusion
     let spec_occ = ((ndv + ao).powf((-16.0 * r - 1.0).exp2()) - 1.0 + ao).clamp(0.22, 1.0);
-    let ibl_spec = mul(mul3(env_spec, brdf_f), spec_occ * 1.05);
+    let ibl_spec = mul(mul3(env_spec, brdf_f), spec_occ * 1.12);
 
     let kd_ibl = mul([1.0 - f_ibl[0], 1.0 - f_ibl[1], 1.0 - f_ibl[2]], 1.0 - m);
     let ibl_diff = mul(mul3(mul3(kd_ibl, albedo), sample_irradiance(n)), ao * 0.96);
 
-    // Calibrated studio exposure for rich midtones and crisp highlights
-    mul(add(direct, add(ibl_diff, ibl_spec)), 0.78)
+    mul(add(direct, add(ibl_diff, ibl_spec)), 0.80)
 }
 
-// --- Bilinear periodic map sampling ---
 #[derive(Clone, Copy)]
 struct Sampler<'a> {
     maps: &'a MaterialMaps,
@@ -292,22 +283,18 @@ impl<'a> Sampler<'a> {
         let s = self.size as f32;
         let x = u.rem_euclid(1.0) * s;
         let y = v.rem_euclid(1.0) * s;
-        let x0 = x.floor() as usize % self.size;
-        let y0 = y.floor() as usize % self.size;
-        let x1 = (x0 + 1) % self.size;
-        let y1 = (y0 + 1) % self.size;
+        let mask = self.size - 1;
+        let pow2 = self.size.is_power_of_two();
+        let x0 = x.floor() as usize;
+        let y0 = y.floor() as usize;
+        let (x0, y0, x1, y1) = if pow2 {
+            (x0 & mask, y0 & mask, (x0 + 1) & mask, (y0 + 1) & mask)
+        } else {
+            let xx = x0 % self.size;
+            let yy = y0 % self.size;
+            (xx, yy, (xx + 1) % self.size, (yy + 1) % self.size)
+        };
         (x0, y0, x1, y1, x - x.floor(), y - y.floor())
-    }
-
-    #[inline]
-    fn height(&self, u: f32, v: f32) -> f32 {
-        let (x0, y0, x1, y1, fx, fy) = self.idx(u, v);
-        let sz = self.size;
-        let h00 = self.maps.height[y0 * sz + x0];
-        let h10 = self.maps.height[y0 * sz + x1];
-        let h01 = self.maps.height[y1 * sz + x0];
-        let h11 = self.maps.height[y1 * sz + x1];
-        (h00 * (1.0 - fx) + h10 * fx) * (1.0 - fy) + (h01 * (1.0 - fx) + h11 * fx) * fy
     }
 
     #[inline]
@@ -340,7 +327,6 @@ impl<'a> Sampler<'a> {
 
         let albedo = b3(&self.maps.albedo_linear);
         let mut nt = b3(&self.maps.normal);
-        // Convert back to canonical OpenGL +Y tangent space for shading
         nt[1] *= self.y_flip;
         nt = normalize(nt);
         let ao = b1(&self.maps.ao);
@@ -349,48 +335,91 @@ impl<'a> Sampler<'a> {
         (albedo, nt, ao, rough, metal)
     }
 
-    /// Parallax occlusion mapping returning shifted `(u, v)`.
-    fn parallax_uv(&self, u: f32, v: f32, view_ts: Vec3, scale: f32) -> (f32, f32) {
-        let vz = view_ts[2].abs().max(0.28);
-        let du = -(view_ts[0] / vz) * scale;
-        let dv = -(view_ts[1] / vz) * scale;
-        const STEPS: usize = 8;
-        let step = 1.0 / STEPS as f32;
-        let mut cur_layer = 0.0f32;
-        let mut cur_u = u;
-        let mut cur_v = v;
-        let mut cur_depth = 1.0 - self.height(cur_u, cur_v);
-        for _ in 0..STEPS {
-            if cur_layer >= cur_depth {
-                break;
-            }
-            cur_u += du * step;
-            cur_v += dv * step;
-            cur_layer += step;
-            cur_depth = 1.0 - self.height(cur_u, cur_v);
-        }
-        (cur_u, cur_v)
+    /// Smooth triplanar projection on the sphere with proper world-space normal blending
+    /// (zero polar pinching, uniform texel density everywhere!).
+    #[inline]
+    fn sample_triplanar(&self, gn: Vec3, scale: f32) -> (Vec3, Vec3, f32, f32, f32) {
+        // Gentle rotation gives heroic 3/4 view across all materials
+        let yaw = 0.24f32;
+        let (sy, cy) = yaw.sin_cos();
+        let p = [gn[0] * cy + gn[2] * sy, gn[1], -gn[0] * sy + gn[2] * cy];
+
+        let ax = p[0].abs().powi(4);
+        let ay = p[1].abs().powi(4);
+        let az = p[2].abs().powi(4);
+        let wsum = (ax + ay + az).max(1e-6);
+        let wx = ax / wsum;
+        let wy = ay / wsum;
+        let wz = az / wsum;
+
+        // Flip U on back faces to maintain right-handed orientation
+        let sx = if p[0] >= 0.0 { 1.0 } else { -1.0 };
+        let sy_s = if p[1] >= 0.0 { 1.0 } else { -1.0 };
+        let sz = if p[2] >= 0.0 { 1.0 } else { -1.0 };
+
+        let (a_x, n_x, ao_x, r_x, m_x) = self.sample_all(-p[2] * sx * scale + 0.5, -p[1] * scale + 0.5);
+        let (a_y, n_y, ao_y, r_y, m_y) = self.sample_all(p[0] * scale + 0.5, p[2] * sy_s * scale + 0.5);
+        let (a_z, n_z, ao_z, r_z, m_z) = self.sample_all(p[0] * sz * scale + 0.5, -p[1] * scale + 0.5);
+
+        // Blend scalar & albedo channels cleanly
+        let albedo = [
+            a_x[0] * wx + a_y[0] * wy + a_z[0] * wz,
+            a_x[1] * wx + a_y[1] * wy + a_z[1] * wz,
+            a_x[2] * wx + a_y[2] * wy + a_z[2] * wz,
+        ];
+        let ao = ao_x * wx + ao_y * wy + ao_z * wz;
+        let rough = r_x * wx + r_y * wy + r_z * wz;
+        let metal = m_x * wx + m_y * wy + m_z * wz;
+
+        // True Whiteout / UDN triplanar normal perturbation around the smooth sphere normal `p`:
+        // A flat normal map (n_x=n_y=0, n_z=1) produces an EXACT round sphere with ZERO cubic faceting!
+        let pert_x: Vec3 = [0.0, -n_x[1], -n_x[0] * sx];
+        let pert_y: Vec3 = [n_y[0], 0.0, n_y[1] * sy_s];
+        let pert_z: Vec3 = [n_z[0] * sz, -n_z[1], 0.0];
+        let pert = add(
+            add(mul(pert_x, wx), mul(pert_y, wy)),
+            mul(pert_z, wz),
+        );
+        // Project perturbation strictly onto sphere tangent plane and combine with `p`
+        let pert_tan = sub(pert, mul(p, dot(pert, p)));
+        let wn_rot = normalize(add(p, pert_tan));
+        // Inverse yaw back to world frame
+        let wn = normalize([
+            wn_rot[0] * cy - wn_rot[2] * sy,
+            wn_rot[1],
+            wn_rot[0] * sy + wn_rot[2] * cy,
+        ]);
+
+        (albedo, wn, ao, rough, metal)
     }
 }
 
 fn backdrop_color(nx: f32, ny: f32) -> Vec3 {
     let d = ((nx * 0.85).powi(2) + ((ny + 0.08) * 0.95).powi(2)).sqrt();
     let glow = (1.0 - d * 0.85).clamp(0.0, 1.0).powi(2);
-    let corner: Vec3 = [0.015, 0.019, 0.025];
-    let center: Vec3 = [0.058, 0.068, 0.082];
+    let corner: Vec3 = [0.013, 0.016, 0.022];
+    let center: Vec3 = [0.052, 0.062, 0.076];
     lerp_v(corner, center, glow)
 }
 
-/// Renders a studio-lit material sphere at `dim x dim` with 2x2 SSAA, parallax depth,
-/// soft grounded contact shadow, and dark slate studio backdrop.
+/// 4x4 rotated-grid subpixel offsets (superior diagonal AA vs regular grid!).
+const SSAA_4X4: [(f32, f32); 16] = [
+    (0.09, 0.14), (0.34, 0.06), (0.59, 0.18), (0.84, 0.10),
+    (0.16, 0.39), (0.41, 0.31), (0.66, 0.43), (0.91, 0.35),
+    (0.06, 0.64), (0.31, 0.56), (0.56, 0.68), (0.81, 0.60),
+    (0.19, 0.89), (0.44, 0.81), (0.69, 0.93), (0.94, 0.85),
+];
+
+/// Renders a studio-lit material sphere at `dim x dim` with **triplanar projection**,
+/// **4x4 rotated-grid SSAA**, upper-hemisphere rim, and dark grounded contact shadow.
 pub fn render_sphere_rgb8(maps: &MaterialMaps, dim: usize) -> Vec<u8> {
     let mut rgb = vec![0u8; dim * dim * 3];
     let sampler = Sampler::new(maps);
     let radius = 0.88f32;
-    let sphere_center_y = 0.05f32;
+    let sphere_center_y = 0.06f32;
     let cam_z = 3.2f32;
-    let fov_scale = 0.58f32; // hero studio framing
-    let tiling = 2.0f32;
+    let fov_scale = 0.58f32;
+    let triplanar_scale = 0.56f32;
 
     std::thread::scope(|scope| {
         let threads = std::thread::available_parallelism()
@@ -407,97 +436,77 @@ pub fn render_sphere_rgb8(maps: &MaterialMaps, dim: usize) -> Vec<u8> {
                 for ry in 0..rows {
                     let py = y_start + ry;
                     for px in 0..dim {
+                        // Fast path: check bounding circle to skip 16x SSAA on empty background corners
+                        let cx = (px as f32 + 0.5) / dim as f32 * 2.0 - 1.0;
+                        let cy = 1.0 - (py as f32 + 0.5) / dim as f32 * 2.0;
+                        let near_sphere = (cx * cx + (cy - 0.06).powi(2)) < 0.72;
+                        let samples: &[(f32, f32)] = if near_sphere {
+                            &SSAA_4X4
+                        } else {
+                            &[(0.5, 0.5)]
+                        };
+
                         let mut acc = [0.0f32; 3];
-                        // 2x2 supersampling AA
-                        for sy in 0..2 {
-                            for sx in 0..2 {
-                                let fx = (px as f32 + (sx as f32 + 0.5) * 0.5) / dim as f32;
-                                let fy = (py as f32 + (sy as f32 + 0.5) * 0.5) / dim as f32;
-                                let ndc_x = fx * 2.0 - 1.0;
-                                let ndc_y = 1.0 - fy * 2.0;
+                        for &(ox, oy) in samples {
+                            let fx = (px as f32 + ox) / dim as f32;
+                            let fy = (py as f32 + oy) / dim as f32;
+                            let ndc_x = fx * 2.0 - 1.0;
+                            let ndc_y = 1.0 - fy * 2.0;
 
-                                let ro: Vec3 = [0.0, 0.0, cam_z];
-                                let rd = normalize([ndc_x * fov_scale, ndc_y * fov_scale, -1.0]);
-                                let oc: Vec3 = [ro[0], ro[1] - sphere_center_y, ro[2]];
-                                let b = dot(oc, rd);
-                                let c = dot(oc, oc) - radius * radius;
-                                let disc = b * b - c;
+                            let ro: Vec3 = [0.0, 0.0, cam_z];
+                            let rd = normalize([ndc_x * fov_scale, ndc_y * fov_scale, -1.0]);
+                            let oc: Vec3 = [ro[0], ro[1] - sphere_center_y, ro[2]];
+                            let b = dot(oc, rd);
+                            let c = dot(oc, oc) - radius * radius;
+                            let disc = b * b - c;
 
-                                let bg = backdrop_color(ndc_x, ndc_y);
-                                let mut col = bg;
+                            let bg = backdrop_color(ndc_x, ndc_y);
+                            let mut col = bg;
 
-                                // Subtle studio floor plane + soft grounded contact shadow
-                                if rd[1] < -0.01 {
-                                    let floor_y = sphere_center_y - radius - 0.04;
-                                    let t_floor = (floor_y - ro[1]) / rd[1];
-                                    if t_floor > 0.0 && t_floor < 14.0 {
-                                        let fxw = ro[0] + rd[0] * t_floor;
-                                        let fzw = ro[2] + rd[2] * t_floor;
-                                        let r2 = fxw * fxw + fzw * fzw;
-                                        let fade = (-(r2) * 0.35).exp();
-                                        let floor_base = lerp_v(bg, [0.075, 0.086, 0.102], fade * 0.65);
-                                        // Offset soft key shadow slightly to the right-back (key is left-front)
-                                        let sxw = fxw - 0.24;
-                                        let szw = fzw + 0.18;
-                                        let contact = (-(r2) * 4.5).exp() * 0.78;
-                                        let cast = (-((sxw * sxw * 0.9 + szw * szw * 1.1)) * 1.65).exp() * 0.52;
-                                        let shadow = (1.0 - contact.max(cast)).clamp(0.14, 1.0);
-                                        col = mul(floor_base, shadow);
-                                    }
+                            // Grounded dark studio cyclorama floor + tight contact occlusion shadow
+                            if rd[1] < -0.01 {
+                                let floor_y = sphere_center_y - radius - 0.015;
+                                let t_floor = (floor_y - ro[1]) / rd[1];
+                                if t_floor > 0.0 && t_floor < 14.0 {
+                                    let fxw = ro[0] + rd[0] * t_floor;
+                                    let fzw = ro[2] + rd[2] * t_floor;
+                                    let r2 = fxw * fxw + fzw * fzw;
+                                    let fade = (-r2 * 0.36).exp();
+                                    let floor_base = lerp_v(bg, [0.068, 0.078, 0.094], fade * 0.68);
+                                    let sxw = fxw - 0.22;
+                                    let szw = fzw + 0.16;
+                                    let contact = (-r2 * 5.2).exp() * 0.88;
+                                    let cast = (-(sxw * sxw * 0.85 + szw * szw * 1.15) * 1.75).exp() * 0.56;
+                                    let shadow = (1.0 - contact.max(cast)).clamp(0.08, 1.0);
+                                    col = mul(floor_base, shadow);
                                 }
-
-                                if disc >= 0.0 {
-                                    let t = -b - disc.sqrt();
-                                    if t > 0.0 {
-                                        let hit = add(ro, mul(rd, t));
-                                        let gn = normalize(sub(hit, [0.0, sphere_center_y, 0.0]));
-                                        let v = mul(rd, -1.0);
-
-                                        // Clean front-facing spherical UV rotated slightly for best hero view
-                                        let yaw = 0.28f32;
-                                        let cy = yaw.cos();
-                                        let syaw = yaw.sin();
-                                        let rn = [
-                                            gn[0] * cy + gn[2] * syaw,
-                                            gn[1],
-                                            -gn[0] * syaw + gn[2] * cy,
-                                        ];
-                                        let u0 = (rn[2].atan2(rn[0]) / (2.0 * PI) + 0.5) * tiling;
-                                        let v0 = (rn[1].clamp(-1.0, 1.0).acos() / PI) * (tiling * 0.65);
-
-                                        // Stable orthonormal TBN basis aligned with spherical UV
-                                        let up: Vec3 = if gn[1].abs() > 0.96 {
-                                            [0.0, 0.0, 1.0]
-                                        } else {
-                                            [0.0, 1.0, 0.0]
-                                        };
-                                        let tangent = normalize(cross(up, gn));
-                                        let bitangent = normalize(cross(gn, tangent));
-
-                                        let view_ts = [
-                                            dot(v, tangent),
-                                            dot(v, bitangent),
-                                            dot(v, gn),
-                                        ];
-                                        let (su, sv) = sampler.parallax_uv(u0, v0, view_ts, 0.018);
-                                        let (albedo, nt, ao, rough, metal) = sampler.sample_all(su, sv);
-
-                                        let n_world = normalize(add(
-                                            add(mul(tangent, nt[0]), mul(bitangent, nt[1])),
-                                            mul(gn, nt[2]),
-                                        ));
-
-                                        col = shade_pbr(n_world, v, albedo, rough, metal, ao);
-                                        // Gentle Fresnel rim polish separating silhouette cleanly from dark backdrop
-                                        let rim_f = (1.0 - dot(gn, v).max(0.0)).powi(4);
-                                        col = add(col, mul([0.22, 0.26, 0.34], rim_f * 0.32));
-                                    }
-                                }
-
-                                acc = add(acc, col);
                             }
+
+                            if disc >= 0.0 {
+                                let t = -b - disc.sqrt();
+                                if t > 0.0 {
+                                    let hit = add(ro, mul(rd, t));
+                                    let gn = normalize(sub(hit, [0.0, sphere_center_y, 0.0]));
+                                    let v = mul(rd, -1.0);
+
+                                    let (albedo, n_world, ao, rough, metal) =
+                                        sampler.sample_triplanar(gn, triplanar_scale);
+
+                                    // Slight bottom hemisphere contact bounce attenuation grounds the sphere!
+                                    let ground_ao = smooth(-0.98, -0.35, gn[1]) * 0.52 + 0.48;
+                                    col = shade_pbr(n_world, v, albedo, rough, metal, ao * ground_ao);
+
+                                    // Upper-hemisphere masked Fresnel rim (ZERO glowing bottom halo!)
+                                    let upper_mask = smooth(-0.08, 0.45, gn[1]);
+                                    let rim_f = (1.0 - dot(gn, v).max(0.0)).powi(4);
+                                    col = add(col, mul([0.20, 0.25, 0.34], rim_f * upper_mask * 0.28));
+                                }
+                            }
+
+                            acc = add(acc, col);
                         }
-                        let avg = mul(acc, 0.25);
+
+                        let avg = mul(acc, 1.0 / samples.len() as f32);
                         let srgb = to_srgb_u8(avg);
                         let o = (ry * dim + px) * 3;
                         chunk[o] = srgb[0];
@@ -536,7 +545,6 @@ pub fn render_tiled_2x2_rgb8(maps: &MaterialMaps, dim: usize) -> Vec<u8> {
                     for px in 0..dim {
                         let u = (px as f32 + 0.5) / dim as f32 * 2.0;
                         let (albedo, nt, ao, rough, metal) = sampler.sample_all(u, v);
-                        // Slight overhead lighting sweep across the panel so relief pops
                         let lx = (px as f32 / dim as f32 - 0.5) * 0.22;
                         let ly = (0.5 - py as f32 / dim as f32) * 0.22;
                         let lv = normalize([v_dir[0] - lx, v_dir[1] - ly, v_dir[2]]);
@@ -555,11 +563,7 @@ pub fn render_tiled_2x2_rgb8(maps: &MaterialMaps, dim: usize) -> Vec<u8> {
     rgb
 }
 
-/// Renders the signature `1024x768` diagnostic sheet (`preview-quad.png`):
-/// - Header bar with name, metadata & PASS/FAIL pill
-/// - Large studio sphere + 2x2 lit tiled panel
-/// - 4 labeled thumbnails (`ALBEDO | NORMAL | ORM | HEIGHT`)
-/// - Quantitative PBR gate metrics card
+/// Renders the signature `1024x768` diagnostic sheet (`preview-quad.png`).
 pub fn render_quad_rgb8(
     maps: &MaterialMaps,
     report: &CheckReport,
@@ -568,51 +572,55 @@ pub fn render_quad_rgb8(
 ) -> Vec<u8> {
     const W: usize = 1024;
     const H: usize = 768;
-    let mut canvas = Canvas::new(W, H, [16, 20, 26]);
+    let mut canvas = Canvas::new(W, H, [15, 19, 24]);
 
     // Header bar
-    canvas.fill_rect(0, 0, W, 52, [12, 15, 20]);
-    canvas.fill_rect(0, 52, W, 1, [42, 50, 62]);
-    let title = format!("MATFORGE  //  {}", maps.name.to_ascii_uppercase());
-    canvas.draw_text(22, 19, &title, 2, [232, 237, 244]);
+    canvas.fill_rect(0, 0, W, 54, [11, 14, 19]);
+    canvas.fill_rect(0, 54, W, 1, [40, 48, 60]);
+    let title = format!("MATFORGE  —  {}", maps.name.to_ascii_uppercase());
+    canvas.draw_vector_text(24.0, 17.0, 20.0, 2.2, &title, [236, 241, 248]);
 
     let meta = format!(
-        "{}  |  {}PX  |  SEED {}  |  {}CM  |  {}",
+        "{}  ·  {}px  ·  seed {}  ·  {}cm  ·  {}",
         maps.surface_type.as_str().to_ascii_uppercase(),
         maps.size,
         maps.seed,
         maps.tiling_cm.round() as i32,
         maps.normal_convention.as_str().to_ascii_uppercase()
     );
-    canvas.draw_text(530, 22, &meta, 1, [148, 160, 178]);
+    canvas.draw_vector_text(520.0, 22.0, 10.5, 1.25, &meta, [148, 160, 178]);
 
-    // PASS/FAIL badge
-    let badge_col = if report.passed { [28, 128, 72] } else { [176, 48, 48] };
-    let badge_txt = if report.passed { "PASS" } else { "FAIL" };
-    canvas.fill_rect(932, 13, 70, 26, badge_col);
-    canvas.draw_text(948, 20, badge_txt, 2, [245, 248, 250]);
+    // Rounded PASS/FAIL badge
+    let badge_col = if report.passed { [24, 134, 74] } else { [180, 48, 48] };
+    canvas.fill_round_rect(928, 13, 72, 28, 6.0, badge_col);
+    canvas.draw_vector_text(
+        944.0,
+        21.0,
+        12.0,
+        1.7,
+        if report.passed { "PASS" } else { "FAIL" },
+        [246, 250, 248],
+    );
 
     // Left hero sphere (472x472)
-    canvas.draw_rect_border(23, 67, 474, 474, [42, 50, 62]);
-    canvas.blit_resized(sphere_512, 512, 512, 24, 68, 472, 472);
-    canvas.fill_rect(30, 74, 120, 18, [12, 16, 22]);
-    canvas.draw_rect_border(30, 74, 120, 18, [44, 54, 68]);
-    canvas.draw_text(38, 79, "GGX STUDIO SPHERE", 1, [202, 212, 226]);
+    canvas.draw_rect_border(23, 68, 474, 474, [38, 46, 58]);
+    canvas.blit_resized(sphere_512, 512, 512, 24, 69, 472, 472);
+    canvas.fill_round_rect(32, 77, 136, 20, 4.0, [13, 17, 23]);
+    canvas.draw_vector_text(40.0, 82.0, 9.5, 1.2, "GGX STUDIO SPHERE", [208, 218, 232]);
 
     // Right 2x2 tiled panel (472x472)
-    canvas.draw_rect_border(527, 67, 474, 474, [42, 50, 62]);
-    canvas.blit_resized(tiled_512, 512, 512, 528, 68, 472, 472);
-    canvas.fill_rect(534, 74, 166, 18, [12, 16, 22]);
-    canvas.draw_rect_border(534, 74, 166, 18, [44, 54, 68]);
-    canvas.draw_text(542, 79, "LIT 2X2 TILED (SEAMLESS)", 1, [216, 226, 238]);
+    canvas.draw_rect_border(527, 68, 474, 474, [38, 46, 58]);
+    canvas.blit_resized(tiled_512, 512, 512, 528, 69, 472, 472);
+    canvas.fill_round_rect(536, 77, 172, 20, 4.0, [13, 17, 23]);
+    canvas.draw_vector_text(544.0, 82.0, 9.5, 1.2, "LIT 2X2 TILED · SEAMLESS", [220, 228, 240]);
 
-    // Bottom 4 map thumbnails (148x148 each)
+    // Bottom 4 map thumbnails (148x148)
     let thumbs: [(&str, Vec<u8>); 4] = [
         ("ALBEDO", maps.albedo_srgb8()),
         ("NORMAL", maps.normal_rgb8()),
-        ("ORM (AO/R/M)", maps.orm_rgb8()),
+        ("ORM  AO/R/M", maps.orm_rgb8()),
         (
-            "HEIGHT (16B)",
+            "HEIGHT  16-BIT",
             maps.height
                 .iter()
                 .flat_map(|&v| {
@@ -627,27 +635,27 @@ pub fn render_quad_rgb8(
     let tsz = 148;
     for (i, (label, buf)) in thumbs.iter().enumerate() {
         let tx = 24 + i * (tsz + 18);
-        canvas.draw_rect_border(tx - 1, ty - 1, tsz + 2, tsz + 2, [42, 50, 62]);
+        canvas.draw_rect_border(tx - 1, ty - 1, tsz + 2, tsz + 2, [40, 48, 60]);
         canvas.blit_resized(buf, maps.size, maps.size, tx, ty, tsz, tsz);
-        canvas.fill_rect(tx, ty + tsz, tsz, 22, [22, 27, 34]);
-        canvas.draw_text(tx + 8, ty + tsz + 7, label, 1, [198, 208, 222]);
+        canvas.fill_rect(tx, ty + tsz, tsz, 24, [20, 25, 32]);
+        canvas.draw_vector_text((tx + 8) as f32, (ty + tsz + 7) as f32, 9.5, 1.2, label, [202, 212, 226]);
     }
 
-    // PBR Gates card on bottom-right
+    // Quantitative PBR Gates Card
     let gx = 696;
     let gy = 561;
     let gw = 304;
-    let gh = 172;
-    canvas.fill_rect(gx, gy, gw, gh, [20, 25, 32]);
+    let gh = 174;
+    canvas.fill_round_rect(gx, gy, gw, gh, 6.0, [20, 25, 32]);
     canvas.draw_rect_border(gx, gy, gw, gh, [46, 56, 70]);
-    canvas.draw_text(gx + 14, gy + 12, "PBR QUANTITATIVE GATES", 1, [220, 228, 238]);
-    canvas.fill_rect(gx + 14, gy + 26, gw - 28, 1, [46, 56, 70]);
+    canvas.draw_vector_text((gx + 14) as f32, (gy + 11) as f32, 10.5, 1.35, "PBR QUANTITATIVE GATES", [226, 234, 244]);
+    canvas.fill_rect(gx + 14, gy + 28, gw - 28, 1, [44, 54, 68]);
 
     let rows = [
         (
             "SEAM ERR",
             format!("{:.4}  (<=0.04)", report.max_seam_err),
-            report.gates.get(0).map(|g| g.passed).unwrap_or(false),
+            report.gates.first().map(|g| g.passed).unwrap_or(false),
         ),
         (
             "ALBEDO",
@@ -667,25 +675,26 @@ pub fn render_quad_rgb8(
     ];
 
     for (i, (k, val, ok)) in rows.iter().enumerate() {
-        let ry = gy + 40 + i * 26;
-        let dot_col = if *ok { [52, 204, 112] } else { [224, 72, 72] };
-        canvas.fill_rect(gx + 14, ry + 1, 7, 7, dot_col);
-        canvas.draw_text(gx + 28, ry, k, 1, [160, 174, 192]);
-        canvas.draw_text(gx + 114, ry, val, 1, [232, 238, 246]);
+        let ry = gy + 41 + i * 26;
+        let dot_col = if *ok { [52, 206, 118] } else { [228, 72, 72] };
+        canvas.fill_circle((gx + 18) as f32, (ry + 5) as f32, 3.8, dot_col);
+        canvas.draw_vector_text((gx + 30) as f32, ry as f32, 9.8, 1.2, k, [158, 172, 190]);
+        canvas.draw_vector_text((gx + 116) as f32, ry as f32, 9.8, 1.25, val, [234, 240, 248]);
     }
 
-    canvas.fill_rect(gx + 14, gy + 146, gw - 28, 1, [46, 56, 70]);
+    canvas.fill_rect(gx + 14, gy + 146, gw - 28, 1, [44, 54, 68]);
     let footer = if report.passed {
-        "VERDICT: PASS  (ALL 4 GATES)"
+        "VERDICT: PASS  ·  ALL 4 GATES"
     } else {
-        "VERDICT: FAIL  (CHECK REPORT)"
+        "VERDICT: FAIL  ·  CHECK REPORT"
     };
-    canvas.draw_text(
-        gx + 14,
-        gy + 154,
+    canvas.draw_vector_text(
+        (gx + 14) as f32,
+        (gy + 155) as f32,
+        9.8,
+        1.3,
         footer,
-        1,
-        if report.passed { [78, 214, 128] } else { [238, 92, 92] },
+        if report.passed { [82, 218, 134] } else { [240, 96, 96] },
     );
 
     canvas.data
@@ -695,38 +704,40 @@ pub fn render_quad_rgb8(
 pub fn render_gallery_12_rgb8(items: &[(&MaterialMaps, &CheckReport, &[u8])]) -> Vec<u8> {
     const W: usize = 1600;
     const H: usize = 1280;
-    let mut canvas = Canvas::new(W, H, [13, 17, 22]);
+    let mut canvas = Canvas::new(W, H, [12, 16, 21]);
 
-    // Header
-    canvas.fill_rect(0, 0, W, 68, [10, 13, 18]);
-    canvas.fill_rect(0, 68, W, 1, [44, 52, 66]);
-    canvas.draw_text(32, 18, "MATFORGE  //  12 PROCEDURAL PBR PRESETS", 2, [238, 242, 248]);
-    canvas.draw_text(
-        32,
-        44,
-        "PURE-RUST ZERO-DEPENDENCY ENGINE  |  TOROIDAL SEAMLESS  |  COOK-TORRANCE GGX  |  2X2 SSAA",
-        1,
-        [142, 154, 172],
+    // Header bar
+    canvas.fill_rect(0, 0, W, 72, [9, 12, 17]);
+    canvas.fill_rect(0, 72, W, 1, [42, 50, 64]);
+    canvas.draw_vector_text(34.0, 15.0, 21.0, 2.3, "MATFORGE  —  PROCEDURAL PBR GALLERY", [240, 244, 250]);
+    canvas.draw_vector_text(
+        34.0,
+        47.0,
+        10.5,
+        1.2,
+        "PURE-RUST ZERO-DEPENDENCY  ·  TRIPLANAR GGX  ·  4X4 SSAA  ·  TOROIDAL SEAMLESS",
+        [146, 158, 176],
     );
 
     let all_pass = items.iter().all(|(_, r, _)| r.passed);
-    let pill_col = if all_pass { [26, 124, 70] } else { [176, 48, 48] };
-    canvas.fill_rect(1418, 19, 150, 30, pill_col);
-    canvas.draw_text(
-        1434,
-        28,
-        if all_pass { "12/12 PASS" } else { "CHECK FAIL" },
-        2,
-        [244, 248, 250],
+    let pill_col = if all_pass { [22, 130, 72] } else { [180, 48, 48] };
+    canvas.fill_round_rect(1414, 19, 152, 34, 7.0, pill_col);
+    canvas.draw_vector_text(
+        1436.0,
+        29.0,
+        13.5,
+        1.85,
+        if all_pass { "12 / 12 PASS" } else { "CHECK FAIL" },
+        [246, 250, 248],
     );
 
     let cols = 4usize;
     let cell_w = 374usize;
-    let cell_h = 382usize;
+    let cell_h = 380usize;
     let gap_x = 14usize;
     let gap_y = 14usize;
     let margin_x = (W - (cols * cell_w + (cols - 1) * gap_x)) / 2;
-    let margin_y = 86usize;
+    let margin_y = 90usize;
 
     for (i, (maps, report, sphere_rgb)) in items.iter().take(12).enumerate() {
         let col = i % cols;
@@ -734,40 +745,40 @@ pub fn render_gallery_12_rgb8(items: &[(&MaterialMaps, &CheckReport, &[u8])]) ->
         let x = margin_x + col * (cell_w + gap_x);
         let y = margin_y + row * (cell_h + gap_y);
 
-        canvas.fill_rect(x, y, cell_w, cell_h, [19, 24, 31]);
-        canvas.draw_rect_border(x, y, cell_w, cell_h, [40, 48, 60]);
+        canvas.fill_round_rect(x, y, cell_w, cell_h, 8.0, [18, 23, 30]);
+        canvas.draw_rect_border(x, y, cell_w, cell_h, [38, 46, 58]);
 
         let src_dim = ((sphere_rgb.len() / 3) as f64).sqrt().round() as usize;
-        let img_sz = 336usize;
+        let img_sz = 330usize;
         let ix = x + (cell_w - img_sz) / 2;
         let iy = y + 8;
         canvas.blit_resized(sphere_rgb, src_dim, src_dim, ix, iy, img_sz, img_sz);
 
-        // Label bar
         let label = maps.name.to_ascii_uppercase();
-        canvas.draw_text(x + 18, y + cell_h - 28, &label, 1, [232, 238, 246]);
+        canvas.draw_vector_text((x + 18) as f32, (y + cell_h - 33) as f32, 11.5, 1.45, &label, [234, 240, 248]);
         let sub = format!(
-            "{}  |  SEAM {:.4}",
+            "{}  ·  SEAM {:.4}",
             maps.surface_type.as_str().to_ascii_uppercase(),
             report.max_seam_err
         );
-        canvas.draw_text(x + 18, y + cell_h - 14, &sub, 1, [132, 146, 166]);
+        canvas.draw_vector_text((x + 18) as f32, (y + cell_h - 16) as f32, 9.2, 1.1, &sub, [136, 150, 170]);
 
-        let dot_c = if report.passed { [52, 204, 112] } else { [224, 72, 72] };
-        canvas.fill_rect(x + cell_w - 56, y + cell_h - 24, 8, 8, dot_c);
-        canvas.draw_text(
-            x + cell_w - 44,
-            y + cell_h - 24,
+        let dot_c = if report.passed { [52, 206, 118] } else { [228, 72, 72] };
+        canvas.fill_circle((x + cell_w - 58) as f32, (y + cell_h - 27) as f32, 4.0, dot_c);
+        canvas.draw_vector_text(
+            (x + cell_w - 49) as f32,
+            (y + cell_h - 32) as f32,
+            10.0,
+            1.35,
             if report.passed { "PASS" } else { "FAIL" },
-            1,
-            if report.passed { [96, 214, 140] } else { [238, 92, 92] },
+            if report.passed { [98, 218, 144] } else { [240, 96, 96] },
         );
     }
 
     canvas.data
 }
 
-// --- Simple canvas & crisp 5x7 bitmap font ---
+// --- Clean Anti-Aliased Canvas + Modern Geometric Sans-Serif Vector SDF Font ---
 struct Canvas {
     w: usize,
     h: usize,
@@ -783,6 +794,19 @@ impl Canvas {
         Self { w, h, data }
     }
 
+    #[inline]
+    fn blend_px(&mut self, x: usize, y: usize, c: [u8; 3], a: f32) {
+        if x >= self.w || y >= self.h || a <= 0.001 {
+            return;
+        }
+        let a = a.clamp(0.0, 1.0);
+        let inv = 1.0 - a;
+        let i = (y * self.w + x) * 3;
+        self.data[i] = (self.data[i] as f32 * inv + c[0] as f32 * a).round() as u8;
+        self.data[i + 1] = (self.data[i + 1] as f32 * inv + c[1] as f32 * a).round() as u8;
+        self.data[i + 2] = (self.data[i + 2] as f32 * inv + c[2] as f32 * a).round() as u8;
+    }
+
     fn fill_rect(&mut self, x: usize, y: usize, rw: usize, rh: usize, c: [u8; 3]) {
         let x_end = (x + rw).min(self.w);
         let y_end = (y + rh).min(self.h);
@@ -790,6 +814,40 @@ impl Canvas {
             for px in x..x_end {
                 let i = (py * self.w + px) * 3;
                 self.data[i..i + 3].copy_from_slice(&c);
+            }
+        }
+    }
+
+    fn fill_round_rect(&mut self, x: usize, y: usize, rw: usize, rh: usize, r: f32, c: [u8; 3]) {
+        let x0 = x as f32;
+        let y0 = y as f32;
+        let hw = rw as f32 * 0.5;
+        let hh = rh as f32 * 0.5;
+        let cx = x0 + hw;
+        let cy = y0 + hh;
+        let r = r.min(hw).min(hh);
+        let y_end = (y + rh + 1).min(self.h);
+        let x_end = (x + rw + 1).min(self.w);
+        for py in y..y_end {
+            for px in x..x_end {
+                let dx = ((px as f32 + 0.5) - cx).abs() - (hw - r);
+                let dy = ((py as f32 + 0.5) - cy).abs() - (hh - r);
+                let d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+                let a = (0.5 - d).clamp(0.0, 1.0);
+                self.blend_px(px, py, c, a);
+            }
+        }
+    }
+
+    fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, c: [u8; 3]) {
+        let x0 = (cx - r - 1.5).max(0.0) as usize;
+        let y0 = (cy - r - 1.5).max(0.0) as usize;
+        let x1 = ((cx + r + 1.5).ceil() as usize).min(self.w);
+        let y1 = ((cy + r + 1.5).ceil() as usize).min(self.h);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let d = ((px as f32 + 0.5) - cx).hypot((py as f32 + 0.5) - cy) - r;
+                self.blend_px(px, py, c, (0.5 - d).clamp(0.0, 1.0));
             }
         }
     }
@@ -837,7 +895,6 @@ impl Canvas {
                 let mut g = 0u32;
                 let mut b = 0u32;
                 let mut cnt = 0u32;
-                // Sample up to 4x4 grid inside box for fast crisp downsampling
                 let step_y = ((sy1 - sy0) / 4).max(1);
                 let step_x = ((sx1 - sx0) / 4).max(1);
                 let mut sy = sy0;
@@ -861,73 +918,119 @@ impl Canvas {
         }
     }
 
-    fn draw_text(&mut self, x: usize, y: usize, text: &str, scale: usize, col: [u8; 3]) {
-        let mut cx = x;
-        for ch in text.bytes() {
-            let g = glyph_5x7(ch);
-            for row in 0..7 {
-                let bits = g[row];
-                for c in 0..5 {
-                    if (bits >> (4 - c)) & 1 != 0 {
-                        self.fill_rect(cx + c * scale, y + row * scale, scale, scale, col);
+    /// Anti-aliased geometric sans-serif SDF stroke renderer (smooth at every scale!).
+    fn draw_vector_text(&mut self, x: f32, y: f32, cap_h: f32, stroke_w: f32, text: &str, col: [u8; 3]) {
+        let half_w = stroke_w * 0.5;
+        let mut cursor = x;
+        for ch in text.chars() {
+            let (segs, advance) = vector_glyph(ch);
+            let gw = advance * cap_h;
+            if !segs.is_empty() {
+                let x0 = (cursor - half_w - 1.5).max(0.0) as usize;
+                let y0 = (y - half_w - 1.5).max(0.0) as usize;
+                let x1 = ((cursor + gw + half_w + 1.5).ceil() as usize).min(self.w);
+                let y1 = ((y + cap_h + half_w + 1.5).ceil() as usize).min(self.h);
+                for py in y0..y1 {
+                    let fy = py as f32 + 0.5;
+                    for px in x0..x1 {
+                        let fx = px as f32 + 0.5;
+                        let mut min_d = 1e9f32;
+                        for &(ax, ay, bx, by) in segs {
+                            let d = seg_dist(
+                                fx,
+                                fy,
+                                cursor + ax * cap_h,
+                                y + ay * cap_h,
+                                cursor + bx * cap_h,
+                                y + by * cap_h,
+                            );
+                            if d < min_d {
+                                min_d = d;
+                            }
+                        }
+                        let alpha = (half_w + 0.65 - min_d).clamp(0.0, 1.0);
+                        if alpha > 0.01 {
+                            self.blend_px(px, py, col, alpha);
+                        }
                     }
                 }
             }
-            cx += 6 * scale;
+            cursor += gw + cap_h * 0.22;
         }
     }
 }
 
-fn glyph_5x7(ch: u8) -> [u8; 7] {
+#[inline]
+fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = bax * bax + bay * bay;
+    let h = if denom < 1e-8 {
+        0.0
+    } else {
+        ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
+    };
+    (pax - bax * h).hypot(pay - bay * h)
+}
+
+type Seg = (f32, f32, f32, f32);
+
+/// Clean geometric sans-serif stroke glyph definitions (normalized to cap_h = 1.0).
+fn vector_glyph(ch: char) -> (&'static [Seg], f32) {
     match ch.to_ascii_uppercase() {
-        b'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        b'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
-        b'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
-        b'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
-        b'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-        b'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
-        b'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
-        b'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        b'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        b'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
-        b'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
-        b'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-        b'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
-        b'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
-        b'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        b'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
-        b'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
-        b'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-        b'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-        b'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        b'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        b'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
-        b'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
-        b'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
-        b'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
-        b'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
-        b'0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
-        b'1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        b'2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
-        b'3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
-        b'4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-        b'5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
-        b'6' => [0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
-        b'7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
-        b'8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-        b'9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
-        b'_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
-        b'-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
-        b'.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
-        b':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000],
-        b'/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
-        b'|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        b'(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
-        b')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
-        b'<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
-        b'>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
-        b'=' => [0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000],
-        b'%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
-        _ => [0; 7],
+        ' ' => (&[], 0.36),
+        'A' => (&[(0.0, 1.0, 0.33, 0.0), (0.33, 0.0, 0.66, 1.0), (0.14, 0.64, 0.52, 0.64)], 0.66),
+        'B' => (&[(0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.44, 0.0), (0.44, 0.0, 0.56, 0.14), (0.56, 0.14, 0.56, 0.34), (0.56, 0.34, 0.44, 0.48), (0.0, 0.48, 0.46, 0.48), (0.46, 0.48, 0.60, 0.62), (0.60, 0.62, 0.60, 0.86), (0.60, 0.86, 0.46, 1.0), (0.46, 1.0, 0.0, 1.0)], 0.60),
+        'C' => (&[(0.58, 0.16, 0.42, 0.02), (0.42, 0.02, 0.22, 0.02), (0.22, 0.02, 0.04, 0.20), (0.04, 0.20, 0.04, 0.80), (0.04, 0.80, 0.22, 0.98), (0.22, 0.98, 0.42, 0.98), (0.42, 0.98, 0.58, 0.84)], 0.60),
+        'D' => (&[(0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.36, 0.0), (0.36, 0.0, 0.58, 0.22), (0.58, 0.22, 0.58, 0.78), (0.58, 0.78, 0.36, 1.0), (0.36, 1.0, 0.0, 1.0)], 0.58),
+        'E' => (&[(0.54, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), (0.0, 1.0, 0.54, 1.0), (0.0, 0.48, 0.44, 0.48)], 0.54),
+        'F' => (&[(0.52, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), (0.0, 0.48, 0.42, 0.48)], 0.52),
+        'G' => (&[(0.58, 0.16, 0.42, 0.02), (0.42, 0.02, 0.22, 0.02), (0.22, 0.02, 0.04, 0.20), (0.04, 0.20, 0.04, 0.80), (0.04, 0.80, 0.22, 0.98), (0.22, 0.98, 0.46, 0.98), (0.46, 0.98, 0.60, 0.82), (0.60, 0.82, 0.60, 0.52), (0.34, 0.52, 0.60, 0.52)], 0.60),
+        'H' => (&[(0.0, 0.0, 0.0, 1.0), (0.58, 0.0, 0.58, 1.0), (0.0, 0.48, 0.58, 0.48)], 0.58),
+        'I' => (&[(0.08, 0.0, 0.08, 1.0)], 0.16),
+        'J' => (&[(0.46, 0.0, 0.46, 0.78), (0.46, 0.78, 0.30, 0.98), (0.30, 0.98, 0.14, 0.98), (0.14, 0.98, 0.02, 0.82)], 0.48),
+        'K' => (&[(0.0, 0.0, 0.0, 1.0), (0.56, 0.0, 0.0, 0.54), (0.18, 0.38, 0.58, 1.0)], 0.58),
+        'L' => (&[(0.0, 0.0, 0.0, 1.0), (0.0, 1.0, 0.52, 1.0)], 0.52),
+        'M' => (&[(0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 0.37, 0.58), (0.37, 0.58, 0.74, 0.0), (0.74, 0.0, 0.74, 1.0)], 0.74),
+        'N' => (&[(0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 0.58, 1.0), (0.58, 1.0, 0.58, 0.0)], 0.58),
+        'O' => (&[(0.22, 0.02, 0.42, 0.02), (0.42, 0.02, 0.60, 0.22), (0.60, 0.22, 0.60, 0.78), (0.60, 0.78, 0.42, 0.98), (0.42, 0.98, 0.22, 0.98), (0.22, 0.98, 0.04, 0.78), (0.04, 0.78, 0.04, 0.22), (0.04, 0.22, 0.22, 0.02)], 0.64),
+        'P' => (&[(0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 0.42, 0.0), (0.42, 0.0, 0.56, 0.14), (0.56, 0.14, 0.56, 0.38), (0.56, 0.38, 0.42, 0.52), (0.42, 0.52, 0.0, 0.52)], 0.56),
+        'Q' => (&[(0.22, 0.02, 0.42, 0.02), (0.42, 0.02, 0.60, 0.22), (0.60, 0.22, 0.60, 0.78), (0.60, 0.78, 0.42, 0.98), (0.42, 0.98, 0.22, 0.98), (0.22, 0.98, 0.04, 0.78), (0.04, 0.78, 0.04, 0.22), (0.04, 0.22, 0.22, 0.02), (0.38, 0.72, 0.62, 1.0)], 0.64),
+        'R' => (&[(0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 0.42, 0.0), (0.42, 0.0, 0.56, 0.14), (0.56, 0.14, 0.56, 0.36), (0.56, 0.36, 0.42, 0.50), (0.42, 0.50, 0.0, 0.50), (0.32, 0.50, 0.58, 1.0)], 0.58),
+        'S' => (&[(0.54, 0.14, 0.40, 0.02), (0.40, 0.02, 0.18, 0.02), (0.18, 0.02, 0.04, 0.16), (0.04, 0.16, 0.04, 0.34), (0.04, 0.34, 0.18, 0.46), (0.18, 0.46, 0.42, 0.54), (0.42, 0.54, 0.56, 0.66), (0.56, 0.66, 0.56, 0.84), (0.56, 0.84, 0.42, 0.98), (0.42, 0.98, 0.16, 0.98), (0.16, 0.98, 0.02, 0.84)], 0.58),
+        'T' => (&[(0.0, 0.0, 0.60, 0.0), (0.30, 0.0, 0.30, 1.0)], 0.60),
+        'U' => (&[(0.02, 0.0, 0.02, 0.78), (0.02, 0.78, 0.20, 0.98), (0.20, 0.98, 0.40, 0.98), (0.40, 0.98, 0.58, 0.78), (0.58, 0.78, 0.58, 0.0)], 0.60),
+        'V' => (&[(0.0, 0.0, 0.31, 1.0), (0.31, 1.0, 0.62, 0.0)], 0.62),
+        'W' => (&[(0.0, 0.0, 0.18, 1.0), (0.18, 1.0, 0.40, 0.28), (0.40, 0.28, 0.62, 1.0), (0.62, 1.0, 0.80, 0.0)], 0.80),
+        'X' => (&[(0.0, 0.0, 0.56, 1.0), (0.56, 0.0, 0.0, 1.0)], 0.56),
+        'Y' => (&[(0.0, 0.0, 0.29, 0.50), (0.58, 0.0, 0.29, 0.50), (0.29, 0.50, 0.29, 1.0)], 0.58),
+        'Z' => (&[(0.0, 0.0, 0.56, 0.0), (0.56, 0.0, 0.0, 1.0), (0.0, 1.0, 0.56, 1.0)], 0.56),
+        '0' => (&[(0.20, 0.02, 0.38, 0.02), (0.38, 0.02, 0.54, 0.20), (0.54, 0.20, 0.54, 0.80), (0.54, 0.80, 0.38, 0.98), (0.38, 0.98, 0.20, 0.98), (0.20, 0.98, 0.04, 0.80), (0.04, 0.80, 0.04, 0.20), (0.04, 0.20, 0.20, 0.02), (0.08, 0.80, 0.50, 0.20)], 0.58),
+        '1' => (&[(0.08, 0.20, 0.28, 0.0), (0.28, 0.0, 0.28, 1.0)], 0.42),
+        '2' => (&[(0.04, 0.20, 0.18, 0.02), (0.18, 0.02, 0.40, 0.02), (0.40, 0.02, 0.54, 0.18), (0.54, 0.18, 0.54, 0.36), (0.54, 0.36, 0.02, 1.0), (0.02, 1.0, 0.56, 1.0)], 0.56),
+        '3' => (&[(0.04, 0.14, 0.18, 0.02), (0.18, 0.02, 0.40, 0.02), (0.40, 0.02, 0.54, 0.16), (0.54, 0.16, 0.54, 0.34), (0.54, 0.34, 0.38, 0.48), (0.22, 0.48, 0.40, 0.48), (0.40, 0.48, 0.56, 0.64), (0.56, 0.64, 0.56, 0.84), (0.56, 0.84, 0.40, 0.98), (0.40, 0.98, 0.16, 0.98), (0.16, 0.98, 0.02, 0.86)], 0.56),
+        '4' => (&[(0.44, 1.0, 0.44, 0.0), (0.44, 0.0, 0.0, 0.68), (0.0, 0.68, 0.58, 0.68)], 0.58),
+        '5' => (&[(0.52, 0.0, 0.06, 0.0), (0.06, 0.0, 0.04, 0.44), (0.04, 0.44, 0.38, 0.44), (0.38, 0.44, 0.54, 0.58), (0.54, 0.58, 0.54, 0.82), (0.54, 0.82, 0.38, 0.98), (0.38, 0.98, 0.14, 0.98), (0.14, 0.98, 0.02, 0.84)], 0.56),
+        '6' => (&[(0.48, 0.06, 0.34, 0.02), (0.34, 0.02, 0.18, 0.04), (0.18, 0.04, 0.04, 0.28), (0.04, 0.28, 0.04, 0.80), (0.04, 0.80, 0.20, 0.98), (0.20, 0.98, 0.40, 0.98), (0.40, 0.98, 0.54, 0.82), (0.54, 0.82, 0.54, 0.60), (0.54, 0.60, 0.38, 0.46), (0.38, 0.46, 0.06, 0.46)], 0.56),
+        '7' => (&[(0.02, 0.0, 0.54, 0.0), (0.54, 0.0, 0.18, 1.0)], 0.56),
+        '8' => (&[(0.20, 0.02, 0.38, 0.02), (0.38, 0.02, 0.52, 0.16), (0.52, 0.16, 0.52, 0.34), (0.52, 0.34, 0.38, 0.48), (0.38, 0.48, 0.20, 0.48), (0.20, 0.48, 0.06, 0.34), (0.06, 0.34, 0.06, 0.16), (0.06, 0.16, 0.20, 0.02), (0.20, 0.48, 0.02, 0.66), (0.02, 0.66, 0.02, 0.84), (0.02, 0.84, 0.18, 0.98), (0.18, 0.98, 0.40, 0.98), (0.40, 0.98, 0.56, 0.84), (0.56, 0.84, 0.56, 0.66), (0.56, 0.66, 0.38, 0.48)], 0.58),
+        '9' => (&[(0.08, 0.94, 0.24, 0.98), (0.24, 0.98, 0.40, 0.96), (0.40, 0.96, 0.54, 0.72), (0.54, 0.72, 0.54, 0.20), (0.54, 0.20, 0.38, 0.02), (0.38, 0.02, 0.18, 0.02), (0.18, 0.02, 0.04, 0.18), (0.04, 0.18, 0.04, 0.40), (0.04, 0.40, 0.20, 0.54), (0.20, 0.54, 0.52, 0.54)], 0.56),
+        '_' => (&[(0.0, 1.0, 0.50, 1.0)], 0.50),
+        '-' => (&[(0.04, 0.52, 0.42, 0.52)], 0.46),
+        '—' => (&[(0.0, 0.52, 0.72, 0.52)], 0.72),
+        '·' => (&[(0.10, 0.50, 0.10, 0.54)], 0.20),
+        '.' => (&[(0.08, 0.94, 0.08, 0.98)], 0.16),
+        ':' => (&[(0.08, 0.30, 0.08, 0.34), (0.08, 0.86, 0.08, 0.90)], 0.16),
+        '/' => (&[(0.04, 1.0, 0.42, 0.0)], 0.44),
+        '|' => (&[(0.08, 0.0, 0.08, 1.0)], 0.16),
+        '(' => (&[(0.24, 0.0, 0.08, 0.24), (0.08, 0.24, 0.08, 0.76), (0.08, 0.76, 0.24, 1.0)], 0.28),
+        ')' => (&[(0.04, 0.0, 0.20, 0.24), (0.20, 0.24, 0.20, 0.76), (0.20, 0.76, 0.04, 1.0)], 0.28),
+        '<' => (&[(0.40, 0.18, 0.04, 0.52), (0.04, 0.52, 0.40, 0.86)], 0.44),
+        '>' => (&[(0.04, 0.18, 0.40, 0.52), (0.40, 0.52, 0.04, 0.86)], 0.44),
+        '=' => (&[(0.04, 0.36, 0.44, 0.36), (0.04, 0.66, 0.44, 0.66)], 0.48),
+        '%' => (&[(0.06, 0.96, 0.52, 0.04), (0.10, 0.12, 0.18, 0.12), (0.18, 0.12, 0.18, 0.22), (0.18, 0.22, 0.10, 0.22), (0.10, 0.22, 0.10, 0.12), (0.40, 0.78, 0.48, 0.78), (0.48, 0.78, 0.48, 0.88), (0.48, 0.88, 0.40, 0.88), (0.40, 0.88, 0.40, 0.78)], 0.58),
+        _ => (&[], 0.32),
     }
 }

@@ -164,6 +164,84 @@ pub fn ensure_safe_dir(path: &Path) -> Result<(), PathError> {
     Ok(())
 }
 
+/// Validates that a single relative filename inside `dir` (and optionally contained in `root`)
+/// is NOT a symlink, contains no separators or `..`, exists as a regular file, and stays strictly
+/// inside `dir` (and `root` if provided).
+pub fn validate_read_file_in_dir(
+    dir: &Path,
+    filename: &str,
+    root: Option<&Path>,
+) -> Result<PathBuf, PathError> {
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+        || filename.contains('\0')
+    {
+        return Err(PathError {
+            code: "SYMLINK_ESCAPE",
+            message: format!("unsafe filename '{}'", filename),
+        });
+    }
+    validate_no_symlink_or_traversal(dir)?;
+    let dir_canon = fs::canonicalize(dir).map_err(|e| PathError {
+        code: "IO_ERROR",
+        message: format!("cannot resolve directory '{}': {}", dir.display(), e),
+    })?;
+    if let Some(r) = root {
+        let root_canon = fs::canonicalize(r).map_err(|e| PathError {
+            code: "INVALID_ROOT",
+            message: format!("cannot resolve root '{}': {}", r.display(), e),
+        })?;
+        if !dir_canon.starts_with(&root_canon) {
+            return Err(PathError {
+                code: "SYMLINK_ESCAPE",
+                message: format!("directory escapes root '{}': {}", r.display(), dir.display()),
+            });
+        }
+    }
+    let full = dir_canon.join(filename);
+    let meta = fs::symlink_metadata(&full).map_err(|e| PathError {
+        code: "IO_ERROR",
+        message: format!("cannot stat '{}': {}", full.display(), e),
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(PathError {
+            code: "SYMLINK_ESCAPE",
+            message: format!("symlink file is forbidden: {}", full.display()),
+        });
+    }
+    if !meta.is_file() {
+        return Err(PathError {
+            code: "INVALID_PATH",
+            message: format!("path is not a regular file: {}", full.display()),
+        });
+    }
+    let file_canon = fs::canonicalize(&full).map_err(|e| PathError {
+        code: "SYMLINK_ESCAPE",
+        message: format!("cannot resolve file '{}': {}", full.display(), e),
+    })?;
+    if !file_canon.starts_with(&dir_canon) {
+        return Err(PathError {
+            code: "SYMLINK_ESCAPE",
+            message: format!("file escapes directory '{}': {}", dir.display(), filename),
+        });
+    }
+    if let Some(r) = root {
+        let root_canon = fs::canonicalize(r).map_err(|e| PathError {
+            code: "INVALID_ROOT",
+            message: format!("cannot resolve root '{}': {}", r.display(), e),
+        })?;
+        if !file_canon.starts_with(&root_canon) {
+            return Err(PathError {
+                code: "SYMLINK_ESCAPE",
+                message: format!("file escapes root '{}': {}", r.display(), filename),
+            });
+        }
+    }
+    Ok(file_canon)
+}
+
 /// Validates a single output file name (no separators, no `..`, no symlinks).
 pub fn safe_write_file(dir: &Path, filename: &str, data: &[u8]) -> Result<PathBuf, PathError> {
     if filename.is_empty()

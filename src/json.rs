@@ -5,6 +5,7 @@ use std::fmt;
 pub enum Json {
     Null,
     Bool(bool),
+    UInt(u64),
     Number(f64),
     String(String),
     Array(Vec<Json>),
@@ -21,6 +22,7 @@ impl Json {
 
     pub fn as_f64(&self) -> Option<f64> {
         match self {
+            Json::UInt(u) => Some(*u as f64),
             Json::Number(n) => Some(*n),
             _ => None,
         }
@@ -28,8 +30,24 @@ impl Json {
 
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Json::Number(n) if *n >= 0.0 && n.is_finite() && n.fract() == 0.0 => Some(*n as u64),
+            Json::UInt(u) => Some(*u),
+            Json::Number(n)
+                if *n >= 0.0
+                    && n.is_finite()
+                    && n.fract() == 0.0
+                    && *n < 9_007_199_254_740_992.0 =>
+            {
+                Some(*n as u64)
+            }
             _ => None,
+        }
+    }
+
+    pub fn is_exact_integer(&self) -> bool {
+        match self {
+            Json::UInt(_) => true,
+            Json::Number(n) => n.is_finite() && n.fract() == 0.0,
+            _ => false,
         }
     }
 
@@ -69,6 +87,7 @@ impl Json {
             Json::Null => out.push_str("null"),
             Json::Bool(true) => out.push_str("true"),
             Json::Bool(false) => out.push_str("false"),
+            Json::UInt(u) => out.push_str(&u.to_string()),
             Json::Number(n) => write_number(out, *n),
             Json::String(s) => write_escaped_string(out, s),
             Json::Array(arr) => {
@@ -101,6 +120,7 @@ impl Json {
             Json::Null => out.push_str("null"),
             Json::Bool(true) => out.push_str("true"),
             Json::Bool(false) => out.push_str("false"),
+            Json::UInt(u) => out.push_str(&u.to_string()),
             Json::Number(n) => write_number(out, *n),
             Json::String(s) => write_escaped_string(out, s),
             Json::Array(arr) => {
@@ -161,8 +181,7 @@ fn write_number(out: &mut String, n: f64) {
     if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
         out.push_str(&format!("{:.0}", n));
     } else {
-        let s = format!("{}", n);
-        out.push_str(&s);
+        out.push_str(&format!("{}", n));
     }
 }
 
@@ -200,8 +219,10 @@ impl fmt::Display for JsonError {
 
 impl std::error::Error for JsonError {}
 
+pub const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
+
 pub fn parse(input: &str) -> Result<Json, JsonError> {
-    if input.len() > 8 * 1024 * 1024 {
+    if input.len() > MAX_JSON_BYTES {
         return Err(JsonError {
             message: "JSON input exceeds 8 MiB limit".into(),
             pos: 0,
@@ -285,7 +306,7 @@ impl<'a> Parser<'a> {
                 self.depth -= 1;
                 v
             }
-            Some(b'-') | Some(b'0'..=b'9') => Ok(Json::Number(self.parse_number()?)),
+            Some(b'-') | Some(b'0'..=b'9') => self.parse_number(),
             Some(_) => Err(self.err("unexpected character")),
             None => Err(self.err("unexpected end of input")),
         }
@@ -345,7 +366,6 @@ impl<'a> Parser<'a> {
                 0x00..=0x1F => return Err(self.err("unescaped control character in string")),
                 b if b < 0x80 => out.push(b as char),
                 b => {
-                    // UTF-8 multi-byte sequence
                     let start = self.pos - 1;
                     let width = if b & 0xE0 == 0xC0 {
                         2
@@ -381,11 +401,14 @@ impl<'a> Parser<'a> {
         Ok(val)
     }
 
-    fn parse_number(&mut self) -> Result<f64, JsonError> {
+    fn parse_number(&mut self) -> Result<Json, JsonError> {
         let start = self.pos;
-        if self.peek() == Some(b'-') {
+        let is_neg = if self.peek() == Some(b'-') {
             self.pos += 1;
-        }
+            true
+        } else {
+            false
+        };
         match self.peek() {
             Some(b'0') => self.pos += 1,
             Some(b'1'..=b'9') => {
@@ -396,7 +419,9 @@ impl<'a> Parser<'a> {
             }
             _ => return Err(self.err("invalid number")),
         }
+        let mut is_float = false;
         if self.peek() == Some(b'.') {
+            is_float = true;
             self.pos += 1;
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
                 return Err(self.err("invalid fractional part in number"));
@@ -406,6 +431,7 @@ impl<'a> Parser<'a> {
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
             self.pos += 1;
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
@@ -419,15 +445,21 @@ impl<'a> Parser<'a> {
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| self.err("invalid number bytes"))?;
+        // Lossless u64 path for non-negative integer tokens
+        if !is_neg && !is_float {
+            if let Ok(u) = s.parse::<u64>() {
+                return Ok(Json::UInt(u));
+            }
+        }
         let n = s.parse::<f64>().map_err(|_| self.err("invalid number"))?;
         if !n.is_finite() {
             return Err(self.err("number out of finite range"));
         }
-        Ok(n)
+        Ok(Json::Number(n))
     }
 
     fn parse_array(&mut self) -> Result<Json, JsonError> {
-        self.pos += 1; // '['
+        self.pos += 1;
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
@@ -446,7 +478,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<Json, JsonError> {
-        self.pos += 1; // '{'
+        self.pos += 1;
         let mut map = BTreeMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {

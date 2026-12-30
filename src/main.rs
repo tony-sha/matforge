@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use matforge::check;
-use matforge::dsl::{self, MAX_RESOLUTION, MAX_SCRIPT_BYTES, SPEC_TEXT};
+use matforge::dsl::{self, MAX_SCRIPT_BYTES, SPEC_TEXT};
 use matforge::eval;
 use matforge::json::Json;
 use matforge::material::NormalConvention;
@@ -55,9 +55,9 @@ USAGE:
   matforge --version
   matforge spec
   matforge presets [--json]
-  matforge build (<file.mf> | --preset <name>) --out <dir> [--size 512|1024|2048|4096] [--seed <u64>] [--normal dx|gl] [--no-render] [--json]
+  matforge build (<file.mf> | --preset <name>) --out <dir> [--size 64..4096] [--seed <u64>] [--normal|--normal-convention dx|gl] [--no-render] [--json]
   matforge check --dir <outDir> [--json]
-  matforge gallery --out <dir> [--size 256|512] [--json]
+  matforge gallery --out <dir> [--size 64..4096] [--json]
   matforge mcp --root <dir>
 
 EXIT CODES:
@@ -126,9 +126,12 @@ fn cmd_build(args: &[String]) -> i32 {
                     return 2;
                 }
                 match args[i].parse::<usize>() {
-                    Ok(s) if (64..=MAX_RESOLUTION).contains(&s) => size_override = Some(s),
+                    Ok(s) if dsl::is_valid_size(s) => size_override = Some(s),
                     _ => {
-                        eprintln!("error: invalid --size '{}' (use 512, 1024, 2048, or 4096)", args[i]);
+                        eprintln!(
+                            "error: invalid --size '{}' (must be power-of-2: 64, 128, 256, 512, 1024, 2048, or 4096)",
+                            args[i]
+                        );
                         return 2;
                     }
                 }
@@ -147,7 +150,7 @@ fn cmd_build(args: &[String]) -> i32 {
                     }
                 }
             }
-            "--normal" => {
+            "--normal" | "--normal-convention" => {
                 i += 1;
                 if i >= args.len() {
                     eprintln!("error: --normal requires dx or gl");
@@ -382,7 +385,9 @@ fn cmd_check(args: &[String]) -> i32 {
         return 2;
     }
 
-    match check::check_dir(dir) {
+    // Check directory & all referenced PNGs against symlinks/escapes and spec consistency
+    let check_res = check::check_dir_contained(dir, None);
+    match check_res {
         Ok((name, report)) => {
             if as_json {
                 let mut m = BTreeMap::new();
@@ -409,7 +414,7 @@ fn cmd_check(args: &[String]) -> i32 {
         }
         Err(e) => {
             eprintln!("error: {}", e);
-            2
+            if e.contains("SYMLINK_ESCAPE") { 2 } else { 2 }
         }
     }
 }
@@ -436,9 +441,12 @@ fn cmd_gallery(args: &[String]) -> i32 {
                     return 2;
                 }
                 match args[i].parse::<usize>() {
-                    Ok(s) if (128..=1024).contains(&s) => size = s,
+                    Ok(s) if dsl::is_valid_size(s) => size = s,
                     _ => {
-                        eprintln!("error: invalid --size '{}' (use 256 or 512)", args[i]);
+                        eprintln!(
+                            "error: invalid --size '{}' (must be power-of-2: 64, 128, 256, 512, 1024, 2048, or 4096)",
+                            args[i]
+                        );
                         return 2;
                     }
                 }

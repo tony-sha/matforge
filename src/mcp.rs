@@ -1,4 +1,4 @@
-//! Lightweight JSON-RPC 2.0 stdio MCP server exposing matforge tools with strict `--root` containment.
+//! Hardened JSON-RPC 2.0 stdio MCP server exposing matforge tools with strict `--root` containment.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::check;
 use crate::dsl::{self, SPEC_TEXT};
 use crate::eval;
-use crate::json::{self, Json};
+use crate::json::{self, Json, MAX_JSON_BYTES};
 use crate::material::NormalConvention;
 use crate::path_guard;
 use crate::png;
@@ -16,27 +16,97 @@ use crate::presets::PRESETS;
 use crate::render;
 use crate::VERSION;
 
+/// Reads a single `\n`-delimited line as raw bytes with a hard `MAX_JSON_BYTES` cap
+/// **before** UTF-8 decoding or trimming.
+fn read_bounded_line(reader: &mut impl BufRead) -> io::Result<Option<Result<Vec<u8>, String>>> {
+    let mut buf = Vec::new();
+    let mut total = 0usize;
+    let mut exceeded = false;
+
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if total == 0 {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let chunk_len = pos + 1;
+            total += chunk_len;
+            if total > MAX_JSON_BYTES {
+                exceeded = true;
+            } else {
+                buf.extend_from_slice(&avail[..pos]);
+            }
+            reader.consume(chunk_len);
+            break;
+        } else {
+            let chunk_len = avail.len();
+            total += chunk_len;
+            if total > MAX_JSON_BYTES {
+                exceeded = true;
+            } else {
+                buf.extend_from_slice(avail);
+            }
+            reader.consume(chunk_len);
+        }
+    }
+
+    if exceeded {
+        return Ok(Some(Err(format!(
+            "request exceeds {} byte limit",
+            MAX_JSON_BYTES
+        ))));
+    }
+    Ok(Some(Ok(buf)))
+}
+
 pub fn serve_stdio(root: &Path) -> Result<(), String> {
     if !root.exists() {
-        fs::create_dir_all(root).map_err(|e| format!("cannot create root '{}': {}", root.display(), e))?;
+        fs::create_dir_all(root)
+            .map_err(|e| format!("cannot create root '{}': {}", root.display(), e))?;
     }
     let root_canon = fs::canonicalize(root)
         .map_err(|e| format!("cannot canonicalize root '{}': {}", root.display(), e))?;
 
     let stdin = io::stdin();
+    let mut reader = io::BufReader::new(stdin.lock());
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
 
-    for line_res in stdin.lock().lines() {
-        let line = match line_res {
-            Ok(l) => l,
+    loop {
+        let line_res = match read_bounded_line(&mut reader) {
+            Ok(Some(v)) => v,
+            Ok(None) => break,
             Err(_) => break,
         };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let resp = handle_message(trimmed, &root_canon);
+        let resp = match line_res {
+            Err(msg) => Some(jsonrpc_error(Json::Null, -32700, &format!("Parse error: {}", msg))),
+            Ok(raw_bytes) => {
+                // Trim ASCII whitespace without decoding invalid UTF-8 yet
+                let start = raw_bytes
+                    .iter()
+                    .position(|b| !b.is_ascii_whitespace())
+                    .unwrap_or(raw_bytes.len());
+                if start == raw_bytes.len() {
+                    continue;
+                }
+                let end = raw_bytes
+                    .iter()
+                    .rposition(|b| !b.is_ascii_whitespace())
+                    .map(|p| p + 1)
+                    .unwrap_or(start);
+                match std::str::from_utf8(&raw_bytes[start..end]) {
+                    Ok(trimmed) => handle_message(trimmed, &root_canon),
+                    Err(_) => Some(jsonrpc_error(
+                        Json::Null,
+                        -32700,
+                        "Parse error: invalid UTF-8 byte sequence",
+                    )),
+                }
+            }
+        };
         if let Some(r) = resp {
             let s = r.to_compact_string();
             let _ = writeln!(out, "{}", s);
@@ -47,21 +117,50 @@ pub fn serve_stdio(root: &Path) -> Result<(), String> {
 }
 
 pub fn handle_message(raw: &str, root: &Path) -> Option<Json> {
+    if raw.len() > MAX_JSON_BYTES {
+        return Some(jsonrpc_error(
+            Json::Null,
+            -32700,
+            "Parse error: request exceeds 8 MiB limit",
+        ));
+    }
     let msg = match json::parse(raw) {
         Ok(v) => v,
         Err(e) => return Some(jsonrpc_error(Json::Null, -32700, &format!("Parse error: {}", e))),
     };
-    let id = msg.get("id").cloned();
+    if !matches!(msg, Json::Object(_)) {
+        return Some(jsonrpc_error(
+            Json::Null,
+            -32600,
+            "Invalid Request: expected JSON object",
+        ));
+    }
+    let id_opt = msg.get("id").cloned();
+    let jsonrpc_ok = msg.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0");
+    if !jsonrpc_ok {
+        return Some(jsonrpc_error(
+            id_opt.unwrap_or(Json::Null),
+            -32600,
+            "Invalid Request: 'jsonrpc' must equal '2.0'",
+        ));
+    }
     let method = match msg.get("method").and_then(|v| v.as_str()) {
-        Some(m) => m,
-        None => {
-            return id.map(|i| jsonrpc_error(i, -32600, "Invalid Request: missing method"));
+        Some(m) if !m.is_empty() => m,
+        _ => {
+            return Some(jsonrpc_error(
+                id_opt.unwrap_or(Json::Null),
+                -32600,
+                "Invalid Request: missing or invalid 'method'",
+            ));
         }
     };
-    let params = msg.get("params").cloned().unwrap_or(Json::Object(BTreeMap::new()));
+    let params = msg
+        .get("params")
+        .cloned()
+        .unwrap_or(Json::Object(BTreeMap::new()));
 
     // Notifications (no id) get no response
-    let id = match id {
+    let id = match id_opt {
         Some(i) => i,
         None => return None,
     };
@@ -110,7 +209,12 @@ fn jsonrpc_error(id: Json, code: i32, message: &str) -> Json {
     Json::Object(obj)
 }
 
-fn tool_schema(name: &str, description: &str, props: BTreeMap<String, Json>, required: &[&str]) -> Json {
+fn tool_schema(
+    name: &str,
+    description: &str,
+    props: BTreeMap<String, Json>,
+    required: &[&str],
+) -> Json {
     let mut schema = BTreeMap::new();
     schema.insert("type".into(), Json::String("object".into()));
     schema.insert("properties".into(), Json::Object(props));
@@ -152,8 +256,8 @@ fn tools_list() -> Json {
     build_props.insert("file".into(), prop_str("Path to .mf script relative to --root"));
     build_props.insert("script".into(), prop_str("Inline .mf DSL script text"));
     build_props.insert("out".into(), prop_str("Output directory relative to --root"));
-    build_props.insert("size".into(), prop_int("Resolution: 512, 1024, 2048, or 4096"));
-    build_props.insert("seed".into(), prop_int("Deterministic u64 seed"));
+    build_props.insert("size".into(), prop_int("Power-of-2 resolution: 64..4096"));
+    build_props.insert("seed".into(), prop_int("Lossless deterministic u64 seed"));
     build_props.insert("normal".into(), prop_str("Normal map convention: dx or gl"));
     build_props.insert("render".into(), prop_bool("Render studio preview PNGs (default true)"));
 
@@ -270,14 +374,27 @@ fn handle_tool_call(params: &Json, root: &Path) -> Result<Json, (i32, String)> {
                 ));
             };
 
-            if let Some(sz) = args.get("size").and_then(|v| v.as_u64()) {
-                if !(64..=4096).contains(&sz) {
-                    return Ok(text_result("size must be within 64..=4096".into(), true));
+            if let Some(sz_val) = args.get("size") {
+                match sz_val.as_u64() {
+                    Some(sz) if dsl::is_valid_size(sz as usize) => def.size = sz as usize,
+                    _ => {
+                        return Ok(text_result(
+                            "size must be a power-of-2 integer (64, 128, 256, 512, 1024, 2048, or 4096)".into(),
+                            true,
+                        ));
+                    }
                 }
-                def.size = sz as usize;
             }
-            if let Some(seed) = args.get("seed").and_then(|v| v.as_u64()) {
-                def.seed = seed;
+            if let Some(seed_val) = args.get("seed") {
+                match seed_val.as_u64() {
+                    Some(seed) => def.seed = seed,
+                    None => {
+                        return Ok(text_result(
+                            "seed must be an exact non-negative u64 integer".into(),
+                            true,
+                        ));
+                    }
+                }
             }
             if let Some(ns) = args.get("normal").and_then(|v| v.as_str()) {
                 match NormalConvention::parse(ns) {
@@ -352,11 +469,14 @@ fn handle_tool_call(params: &Json, root: &Path) -> Result<Json, (i32, String)> {
                 Ok(p) => p,
                 Err(e) => return Ok(text_result(e.to_string(), true)),
             };
-            match check::check_dir(&dir) {
+            match check::check_dir_contained(&dir, Some(root)) {
                 Ok((mat_name, report)) => {
                     let mut m = BTreeMap::new();
                     m.insert("name".into(), Json::String(mat_name));
-                    m.insert("verdict".into(), Json::String(if report.passed { "PASS" } else { "FAIL" }.into()));
+                    m.insert(
+                        "verdict".into(),
+                        Json::String(if report.passed { "PASS" } else { "FAIL" }.into()),
+                    );
                     m.insert("checks".into(), report.to_json());
                     Ok(text_result(Json::Object(m).to_pretty_string(), !report.passed))
                 }
