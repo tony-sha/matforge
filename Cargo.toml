@@ -1,0 +1,23 @@
+[package]
+name = "matforge"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust headless procedural PBR material and seamless texture engine"
+authors = ["tony-sha <tony-sha@users.noreply.github.com>"]
+
+[lib]
+name = "matforge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "matforge"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
