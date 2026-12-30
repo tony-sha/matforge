@@ -344,10 +344,10 @@ impl<'a> Sampler<'a> {
         let (sy, cy) = yaw.sin_cos();
         let p = [gn[0] * cy + gn[2] * sy, gn[1], -gn[0] * sy + gn[2] * cy];
 
-        let ax = p[0].abs().powi(4);
-        let ay = p[1].abs().powi(4);
-        let az = p[2].abs().powi(4);
-        let wsum = (ax + ay + az).max(1e-6);
+        let ax = p[0].abs().powi(12);
+        let ay = p[1].abs().powi(12);
+        let az = p[2].abs().powi(12);
+        let wsum = (ax + ay + az).max(1e-12);
         let wx = ax / wsum;
         let wy = ay / wsum;
         let wz = az / wsum;
@@ -578,7 +578,9 @@ pub fn render_quad_rgb8(
     canvas.fill_rect(0, 0, W, 54, [11, 14, 19]);
     canvas.fill_rect(0, 54, W, 1, [40, 48, 60]);
     let title = format!("MATFORGE  —  {}", maps.name.to_ascii_uppercase());
-    canvas.draw_vector_text(24.0, 17.0, 20.0, 2.2, &title, [236, 241, 248]);
+    let title_h = if maps.name.len() > 18 { 16.0 } else { 19.0 };
+    let title_y = if maps.name.len() > 18 { 19.0 } else { 17.0 };
+    canvas.draw_vector_text(24.0, title_y, title_h, if maps.name.len() > 18 { 1.9 } else { 2.15 }, &title, [236, 241, 248]);
 
     let meta = format!(
         "{}  ·  {}px  ·  seed {}  ·  {}cm  ·  {}",
@@ -588,7 +590,8 @@ pub fn render_quad_rgb8(
         maps.tiling_cm.round() as i32,
         maps.normal_convention.as_str().to_ascii_uppercase()
     );
-    canvas.draw_vector_text(520.0, 22.0, 10.5, 1.25, &meta, [148, 160, 178]);
+    let meta_w = measure_vector_text(9.8, &meta);
+    canvas.draw_vector_text((912.0 - meta_w).max(520.0), 22.0, 9.8, 1.2, &meta, [148, 160, 178]);
 
     // Rounded PASS/FAIL badge
     let badge_col = if report.passed { [24, 134, 74] } else { [180, 48, 48] };
@@ -958,6 +961,15 @@ impl Canvas {
             cursor += gw + cap_h * 0.22;
         }
     }
+}
+
+fn measure_vector_text(cap_h: f32, text: &str) -> f32 {
+    let mut w = 0.0f32;
+    for ch in text.chars() {
+        let (_, advance) = vector_glyph(ch);
+        w += advance * cap_h + cap_h * 0.22;
+    }
+    w
 }
 
 #[inline]

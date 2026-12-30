@@ -25,9 +25,18 @@ pub struct CheckReport {
     pub passed: bool,
     pub gates: Vec<GateResult>,
     pub max_seam_err: f64,
+    pub max_seam_burst_8px: f64,
     pub albedo_in_range_pct: f64,
     pub normal_valid_pct: f64,
     pub roughness_std: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DirCheckOutcome {
+    pub name: String,
+    pub saved_verdict: Option<String>,
+    pub matches_saved_spec: bool,
+    pub report: CheckReport,
 }
 
 impl CheckReport {
@@ -82,88 +91,177 @@ pub fn run_gates_raw(
                 detail: "buffer sizes do not match map dimensions".into(),
             }],
             max_seam_err: 1.0,
+            max_seam_burst_8px: 1.0,
             albedo_in_range_pct: 0.0,
             normal_valid_pct: 0.0,
             roughness_std: 0.0,
         };
     }
 
-    // Per-pixel, per-channel exact wrap L1 error across EVERY row and EVERY column.
-    let seam_rgb = |buf: &[u8]| -> f64 {
-        let mut h_sum = 0.0f64;
-        for y in 0..size {
-            let l = (y * size) * 3;
-            let r = (y * size + (size - 1)) * 3;
-            h_sum += (buf[l] as f64 - buf[r] as f64).abs()
-                + (buf[l + 1] as f64 - buf[r + 1] as f64).abs()
-                + (buf[l + 2] as f64 - buf[r + 2] as f64).abs();
+    // Per-pixel, per-channel exact excess wrap discontinuity across EVERY row & EVERY column:
+    //   wrap = |p(0) - p(W-1)|
+    //   base = 0.5 * (|p(1) - p(0)| + |p(W-1) - p(W-2)|)
+    //   excess = max(0, wrap - base)
+    // Checks BOTH global mean excess <= 0.04 AND max 8-pixel circular sliding-window mean excess <= 0.12
+    // so opposing-channel seams, odd-row mismatches, and localized 8-16px bursts ALL fail reliably
+    // while legitimate sharp periodic features pass cleanly at both 512px and 1024px!
+    let seam_metrics_1d = |vals: &[f64]| -> (f64, f64) {
+        let m = vals.len();
+        if m == 0 {
+            return (0.0, 0.0);
         }
-        let h_mean = h_sum / (size as f64 * 3.0 * 255.0);
-
-        let mut v_sum = 0.0f64;
-        for x in 0..size {
-            let t = x * 3;
-            let b = ((size - 1) * size + x) * 3;
-            v_sum += (buf[t] as f64 - buf[b] as f64).abs()
-                + (buf[t + 1] as f64 - buf[b + 1] as f64).abs()
-                + (buf[t + 2] as f64 - buf[b + 2] as f64).abs();
+        let mean: f64 = vals.iter().sum::<f64>() / m as f64;
+        let win = m.min(8);
+        let mut cur: f64 = vals[..win].iter().sum();
+        let mut max_win = cur / win as f64;
+        if m > win {
+            for start in 1..m {
+                cur -= vals[start - 1];
+                cur += vals[(start + win - 1) % m];
+                let avg = cur / win as f64;
+                if avg > max_win {
+                    max_win = avg;
+                }
+            }
         }
-        let v_mean = v_sum / (size as f64 * 3.0 * 255.0);
-        h_mean.max(v_mean)
+        (mean, max_win)
     };
 
-    let seam_ch = |buf: &[u8], ch: usize| -> f64 {
-        let mut h_sum = 0.0f64;
+    let seam_rgb = |buf: &[u8]| -> (f64, f64) {
+        let mut h_rows = vec![0.0f64; size];
         for y in 0..size {
-            let l = (y * size) * 3 + ch;
-            let r = (y * size + (size - 1)) * 3 + ch;
-            h_sum += (buf[l] as f64 - buf[r] as f64).abs();
+            let mut row_ex = 0.0f64;
+            let l0 = (y * size) * 3;
+            let r0 = (y * size + (size - 1)) * 3;
+            let l1 = if size >= 3 { (y * size + 1) * 3 } else { l0 };
+            let r1 = if size >= 3 { (y * size + (size - 2)) * 3 } else { r0 };
+            for c in 0..3 {
+                let wrap = (buf[l0 + c] as f64 - buf[r0 + c] as f64).abs();
+                let base = if size >= 3 {
+                    0.5 * ((buf[l1 + c] as f64 - buf[l0 + c] as f64).abs()
+                        + (buf[r0 + c] as f64 - buf[r1 + c] as f64).abs())
+                } else {
+                    0.0
+                };
+                row_ex += (wrap - base).max(0.0);
+            }
+            h_rows[y] = row_ex / (3.0 * 255.0);
         }
-        let mut v_sum = 0.0f64;
+
+        let mut v_cols = vec![0.0f64; size];
         for x in 0..size {
-            let t = x * 3 + ch;
-            let b = ((size - 1) * size + x) * 3 + ch;
-            v_sum += (buf[t] as f64 - buf[b] as f64).abs();
+            let mut col_ex = 0.0f64;
+            let t0 = x * 3;
+            let b0 = ((size - 1) * size + x) * 3;
+            let t1 = if size >= 3 { (size + x) * 3 } else { t0 };
+            let b1 = if size >= 3 { ((size - 2) * size + x) * 3 } else { b0 };
+            for c in 0..3 {
+                let wrap = (buf[t0 + c] as f64 - buf[b0 + c] as f64).abs();
+                let base = if size >= 3 {
+                    0.5 * ((buf[t1 + c] as f64 - buf[t0 + c] as f64).abs()
+                        + (buf[b0 + c] as f64 - buf[b1 + c] as f64).abs())
+                } else {
+                    0.0
+                };
+                col_ex += (wrap - base).max(0.0);
+            }
+            v_cols[x] = col_ex / (3.0 * 255.0);
         }
-        (h_sum / (size as f64 * 255.0)).max(v_sum / (size as f64 * 255.0))
+
+        let (hm, hb) = seam_metrics_1d(&h_rows);
+        let (vm, vb) = seam_metrics_1d(&v_cols);
+        (hm.max(vm), hb.max(vb))
     };
 
-    let seam_gray16 = |buf: &[u16]| -> f64 {
-        let mut h_sum = 0.0f64;
+    let seam_ch = |buf: &[u8], ch: usize| -> (f64, f64) {
+        let mut h_rows = vec![0.0f64; size];
         for y in 0..size {
-            let l = buf[y * size] as f64;
-            let r = buf[y * size + (size - 1)] as f64;
-            h_sum += (l - r).abs();
+            let l0 = (y * size) * 3 + ch;
+            let r0 = (y * size + (size - 1)) * 3 + ch;
+            let wrap = (buf[l0] as f64 - buf[r0] as f64).abs();
+            let base = if size >= 3 {
+                let l1 = (y * size + 1) * 3 + ch;
+                let r1 = (y * size + (size - 2)) * 3 + ch;
+                0.5 * ((buf[l1] as f64 - buf[l0] as f64).abs()
+                    + (buf[r0] as f64 - buf[r1] as f64).abs())
+            } else {
+                0.0
+            };
+            h_rows[y] = (wrap - base).max(0.0) / 255.0;
         }
-        let mut v_sum = 0.0f64;
+        let mut v_cols = vec![0.0f64; size];
         for x in 0..size {
-            let t = buf[x] as f64;
-            let b = buf[(size - 1) * size + x] as f64;
-            v_sum += (t - b).abs();
+            let t0 = x * 3 + ch;
+            let b0 = ((size - 1) * size + x) * 3 + ch;
+            let wrap = (buf[t0] as f64 - buf[b0] as f64).abs();
+            let base = if size >= 3 {
+                let t1 = (size + x) * 3 + ch;
+                let b1 = ((size - 2) * size + x) * 3 + ch;
+                0.5 * ((buf[t1] as f64 - buf[t0] as f64).abs()
+                    + (buf[b0] as f64 - buf[b1] as f64).abs())
+            } else {
+                0.0
+            };
+            v_cols[x] = (wrap - base).max(0.0) / 255.0;
         }
-        (h_sum / (size as f64 * 65535.0)).max(v_sum / (size as f64 * 65535.0))
+        let (hm, hb) = seam_metrics_1d(&h_rows);
+        let (vm, vb) = seam_metrics_1d(&v_cols);
+        (hm.max(vm), hb.max(vb))
     };
 
-    // Exact per-channel mean L1 across ALL rows & ALL cols.
-    // We also verify against exact interior gradient only for legitimate micro-relief textures
-    // by ensuring raw wrap error <= 0.04 OR (never masking opposing-channel / alternating bursts!).
-    let seam_albedo = seam_rgb(albedo_srgb8);
-    let seam_normal = seam_rgb(normal_rgb8);
-    let seam_height = seam_gray16(height_u16);
-    let seam_rough = seam_ch(orm_rgb8, 1);
+    let seam_gray16 = |buf: &[u16]| -> (f64, f64) {
+        let mut h_rows = vec![0.0f64; size];
+        for y in 0..size {
+            let l0 = y * size;
+            let r0 = y * size + (size - 1);
+            let wrap = (buf[l0] as f64 - buf[r0] as f64).abs();
+            let base = if size >= 3 {
+                0.5 * ((buf[l0 + 1] as f64 - buf[l0] as f64).abs()
+                    + (buf[r0] as f64 - buf[r0 - 1] as f64).abs())
+            } else {
+                0.0
+            };
+            h_rows[y] = (wrap - base).max(0.0) / 65535.0;
+        }
+        let mut v_cols = vec![0.0f64; size];
+        for x in 0..size {
+            let t0 = x;
+            let b0 = (size - 1) * size + x;
+            let wrap = (buf[t0] as f64 - buf[b0] as f64).abs();
+            let base = if size >= 3 {
+                0.5 * ((buf[size + x] as f64 - buf[t0] as f64).abs()
+                    + (buf[b0] as f64 - buf[(size - 2) * size + x] as f64).abs())
+            } else {
+                0.0
+            };
+            v_cols[x] = (wrap - base).max(0.0) / 65535.0;
+        }
+        let (hm, hb) = seam_metrics_1d(&h_rows);
+        let (vm, vb) = seam_metrics_1d(&v_cols);
+        (hm.max(vm), hb.max(vb))
+    };
+
+    let (seam_albedo, burst_albedo) = seam_rgb(albedo_srgb8);
+    let (seam_normal, burst_normal) = seam_rgb(normal_rgb8);
+    let (seam_height, burst_height) = seam_gray16(height_u16);
+    let (seam_rough, burst_rough) = seam_ch(orm_rgb8, 1);
 
     let max_seam_err = seam_albedo
         .max(seam_normal)
         .max(seam_height)
         .max(seam_rough);
+    let max_seam_burst_8px = burst_albedo
+        .max(burst_normal)
+        .max(burst_height)
+        .max(burst_rough);
     let g_seam = GateResult {
         code: "PBR_SEAM_DISCONTINUITY",
-        passed: max_seam_err <= 0.04,
+        passed: max_seam_err <= 0.04 && max_seam_burst_8px <= 0.12,
         value: max_seam_err,
-        threshold: "<= 0.04".into(),
+        threshold: "mean <= 0.04 & burst8 <= 0.12".into(),
         detail: format!(
-            "albedo={:.4} normal={:.4} height={:.4} rough={:.4}",
-            seam_albedo, seam_normal, seam_height, seam_rough
+            "albedo={:.4} normal={:.4} height={:.4} rough={:.4} burst8={:.4}",
+            seam_albedo, seam_normal, seam_height, seam_rough, max_seam_burst_8px
         ),
     };
 
@@ -254,6 +352,7 @@ pub fn run_gates_raw(
         passed,
         gates,
         max_seam_err,
+        max_seam_burst_8px,
         albedo_in_range_pct: albedo_pct,
         normal_valid_pct: normal_pct,
         roughness_std: std,
@@ -319,10 +418,11 @@ pub fn build_spec_json(
 /// `material-spec.json` and EVERY referenced map/preview file, verifies dimensions match `spec`,
 /// and evaluates all 4 PBR gates live on disk.
 pub fn check_dir(dir: &Path) -> Result<(String, CheckReport), String> {
-    check_dir_contained(dir, None)
+    let out = check_dir_contained(dir, None)?;
+    Ok((out.name, out.report))
 }
 
-pub fn check_dir_contained(dir: &Path, root: Option<&Path>) -> Result<(String, CheckReport), String> {
+pub fn check_dir_contained(dir: &Path, root: Option<&Path>) -> Result<DirCheckOutcome, String> {
     // Strictly validate dir and material-spec.json against symlinks & root escape
     let spec_path = path_guard::validate_read_file_in_dir(dir, "material-spec.json", root)
         .map_err(|e| e.to_string())?;
@@ -335,6 +435,10 @@ pub fn check_dir_contained(dir: &Path, root: Option<&Path>) -> Result<(String, C
         .and_then(|v| v.as_str())
         .ok_or_else(|| "material-spec.json missing 'name'".to_string())?
         .to_string();
+    let saved_verdict = spec
+        .get("verdict")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     let allow_flat = spec
         .get("allowFlatRoughness")
         .and_then(|v| v.as_bool())
@@ -431,5 +535,15 @@ pub fn check_dir_contained(dir: &Path, root: Option<&Path>) -> Result<(String, C
         &height_u16,
         allow_flat,
     );
-    Ok((name, report))
+    let live_verdict = if report.passed { "PASS" } else { "FAIL" };
+    let matches_saved_spec = saved_verdict
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case(live_verdict))
+        .unwrap_or(false);
+    Ok(DirCheckOutcome {
+        name,
+        saved_verdict,
+        matches_saved_spec,
+        report,
+    })
 }

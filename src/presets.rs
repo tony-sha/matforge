@@ -286,10 +286,10 @@ layer nickel_crest = fbm(scale: 8.0, octaves: 3, warp: 0.10) {
   surface: clay
   seed: 606
   normal: dx
-  normal_strength: 5.8
-  ao_strength: 0.86
+  normal_strength: 4.2
+  ao_strength: 0.84
 }
-layer clay = cracks(cells: 6, width: 0.064) {
+layer clay = cracks(cells: 6, width: 0.088) {
   ramp("#653826", "#9a5438", "#c3714d", "#d88c65")
   rough: 0.78..0.96
   drive: height
@@ -396,7 +396,7 @@ layer mortar = fbm(scale: 14.0, octaves: 3, warp: 0.15) {
 }
 layer titanium = metal_grain(scale: 3.0, mode: brushed) {
   ramp("#8e959f", "#a9b0ba", "#c4cad3", "#dae0e6")
-  rough: 0.20..0.38
+  rough: 0.16..0.46
   metal: 0.96..1.0
   drive: accent
 }
@@ -448,7 +448,7 @@ layer kiln_pool = fbm(scale: 4.0, octaves: 3, warp: 0.32) {
 layer craze = ceramic_glaze(cells: 10) {
   mask: base_mask
   ramp("#26302d", "#3a4541")
-  rough: 0.46..0.68
+  rough: 0.24..0.42
   height_blend: 0.10
   height_offset: -0.02
   blend: 0.84

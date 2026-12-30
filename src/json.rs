@@ -28,17 +28,11 @@ impl Json {
         }
     }
 
+    /// Strictly returns `Some(u)` ONLY for exact unsigned integer JSON tokens (`Json::UInt`),
+    /// rejecting float tokens such as `512.0`, `512.00000000000001`, `511.99999999999999`, or `512.5`.
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Json::UInt(u) => Some(*u),
-            Json::Number(n)
-                if *n >= 0.0
-                    && n.is_finite()
-                    && n.fract() == 0.0
-                    && *n < 9_007_199_254_740_992.0 =>
-            {
-                Some(*n as u64)
-            }
             _ => None,
         }
     }

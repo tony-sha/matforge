@@ -470,15 +470,17 @@ fn handle_tool_call(params: &Json, root: &Path) -> Result<Json, (i32, String)> {
                 Err(e) => return Ok(text_result(e.to_string(), true)),
             };
             match check::check_dir_contained(&dir, Some(root)) {
-                Ok((mat_name, report)) => {
+                Ok(out) => {
+                    let live = if out.report.passed { "PASS" } else { "FAIL" };
                     let mut m = BTreeMap::new();
-                    m.insert("name".into(), Json::String(mat_name));
-                    m.insert(
-                        "verdict".into(),
-                        Json::String(if report.passed { "PASS" } else { "FAIL" }.into()),
-                    );
-                    m.insert("checks".into(), report.to_json());
-                    Ok(text_result(Json::Object(m).to_pretty_string(), !report.passed))
+                    m.insert("name".into(), Json::String(out.name));
+                    m.insert("verdict".into(), Json::String(live.into()));
+                    if let Some(sv) = out.saved_verdict {
+                        m.insert("savedVerdict".into(), Json::String(sv));
+                    }
+                    m.insert("matchesSavedSpec".into(), Json::Bool(out.matches_saved_spec));
+                    m.insert("checks".into(), out.report.to_json());
+                    Ok(text_result(Json::Object(m).to_pretty_string(), !out.report.passed))
                 }
                 Err(e) => Ok(text_result(e, true)),
             }

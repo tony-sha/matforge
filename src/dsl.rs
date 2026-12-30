@@ -171,7 +171,10 @@ pub enum MaskExpr {
     Mul(Box<MaskExpr>, Box<MaskExpr>),
 }
 
-/// Computes exact AST nesting depth of a `MaskExpr` (leaf = 1, `invert`/`*` = 1 + child max).
+/// Computes exact AST nesting depth of a `MaskExpr`:
+/// leaf = 0, unary `invert(...)` and binary `*` = `1 + max(child depths)`.
+/// Thus 8 nested `invert(...)` = depth 8 (allowed), 9 nested `invert(...)` = depth 9 (rejected),
+/// 9 terms joined by `*` = depth 8 (allowed), 10+ terms = depth >= 9 (rejected).
 pub fn mask_depth(expr: &MaskExpr) -> usize {
     match expr {
         MaskExpr::All
@@ -182,7 +185,7 @@ pub fn mask_depth(expr: &MaskExpr) -> usize {
         | MaskExpr::Cavity(_, _)
         | MaskExpr::Slope(_, _)
         | MaskExpr::Ao(_, _)
-        | MaskExpr::Noise { .. } => 1,
+        | MaskExpr::Noise { .. } => 0,
         MaskExpr::Invert(inner) => 1 + mask_depth(inner),
         MaskExpr::Mul(a, b) => 1 + mask_depth(a).max(mask_depth(b)),
     }
@@ -948,10 +951,12 @@ impl Parser {
                     .map(|t| t.kind == TokKind::Colon)
                     .unwrap_or(false);
                 if look_colon {
-                    let (name, nl, nc) = self.expect_ident()?;
+                    let (name, _, _) = self.expect_ident()?;
                     self.next(); // ':'
+                    let vl = self.peek().line;
+                    let vc = self.peek().col;
                     let val = self.parse_arg_val()?;
-                    args.push((Some(name), val, nl, nc));
+                    args.push((Some(name), val, vl, vc));
                     continue;
                 }
             }
@@ -1079,8 +1084,9 @@ impl Parser {
             }
         };
 
-        // Check for unknown named args
+        // Check for duplicate or unknown named args (report value token line:col!)
         let check_keys = |allowed: &[&str]| -> Result<(), DslError> {
+            let mut seen: Vec<&str> = Vec::new();
             for (k, _, al, ac) in &args {
                 if let Some(name_k) = k {
                     if !allowed.contains(&name_k.as_str()) {
@@ -1091,6 +1097,15 @@ impl Parser {
                             format!("allowed args: {}", allowed.join(", ")),
                         ));
                     }
+                    if seen.contains(&name_k.as_str()) {
+                        return Err(self.err_at(
+                            *al,
+                            *ac,
+                            format!("duplicate argument '{}' for generator '{}'", name_k, name),
+                            "specify each named argument at most once",
+                        ));
+                    }
+                    seen.push(name_k.as_str());
                 }
             }
             Ok(())
@@ -1217,23 +1232,23 @@ impl Parser {
     }
 
     fn parse_mask(&mut self, depth: usize) -> Result<MaskExpr, DslError> {
-        if depth >= MAX_MASK_DEPTH {
+        if depth > MAX_MASK_DEPTH + 16 {
             return Err(self.err(
                 format!("mask nesting depth exceeded maximum {}", MAX_MASK_DEPTH),
                 "simplify mask expression (max depth 8)",
             ));
         }
         let mut lhs = self.parse_mask_atom(depth)?;
-        let mut chain_len = 1usize;
+        let mut chain_count = 0usize;
         while matches!(self.peek().kind, TokKind::Star) {
             let st = self.next();
-            chain_len += 1;
-            if depth + chain_len > MAX_MASK_DEPTH {
+            chain_count += 1;
+            if chain_count > 64 {
                 return Err(self.err_at(
                     st.line,
                     st.col,
-                    format!("mask expression depth exceeds maximum {}", MAX_MASK_DEPTH),
-                    "simplify chained '*' mask terms (max depth 8)",
+                    "too many chained '*' mask terms (max depth 8)",
+                    "simplify mask expression",
                 ));
             }
             let rhs = self.parse_mask_atom(depth + 1)?;

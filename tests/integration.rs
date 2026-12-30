@@ -161,22 +161,35 @@ fn dsl_parser_strict_validation_and_bounds() {
     assert_eq!(def.normal_convention, NormalConvention::Gl);
     assert!(mask_depth(&def.layers[0].mask) <= 8);
 
-    // P1-1, P1-2, P1-3: every invalid/out-of-range/deep input must fail with line:col!
-    let deep_16 = vec!["all"; 16].join(" * ");
-    let deep_script = format!(
-        "material \"ok\" {{ size: 256 }} layer b = fbm() {{ mask: {} }}",
-        deep_16
+    // P1-1, P1-2, P1-3: every invalid/out-of-range/duplicate/deep input must fail with line:col!
+    let deep_8_inv = format!("{}all{}", "invert(".repeat(8), ")".repeat(8));
+    assert_eq!(
+        mask_depth(&parse_script(&format!("material \"ok\" {{ size: 256 }} layer b = fbm() {{ mask: {} }}", deep_8_inv)).unwrap().layers[0].mask),
+        8
     );
+    let mul_9 = vec!["all"; 9].join(" * ");
+    assert_eq!(
+        mask_depth(&parse_script(&format!("material \"ok\" {{ size: 256 }} layer b = fbm() {{ mask: {} }}", mul_9)).unwrap().layers[0].mask),
+        8
+    );
+
+    let deep_9_inv = format!("{}all{}", "invert(".repeat(9), ")".repeat(9));
+    let mul_10 = vec!["all"; 10].join(" * ");
+    let deep_16 = vec!["all"; 16].join(" * ");
     let bad_cases = [
         "".to_string(),
         "material \"../evil\" { size: 256 } layer b = fbm() {}".to_string(),
         "material \"ok\" { size: 333 } layer b = fbm() {}".to_string(),
         "material \"ok\" { size: 512.5 } layer b = fbm() {}".to_string(),
+        "material \"ok\" { size: 512.0 } layer b = fbm() {}".to_string(),
         "material \"ok\" { size: 0 } layer b = fbm() {}".to_string(),
         "material \"ok\" { size: 999999 } layer b = fbm() {}".to_string(),
         "material \"ok\" { tiling_cm: 0 } layer b = fbm() {}".to_string(),
         "material \"ok\" { tiling_cm: -10 } layer b = fbm() {}".to_string(),
         "material \"ok\" { size: 256 } layer b = fbm(octaves: 9999) {}".to_string(),
+        "material \"ok\" { size: 256 } layer b = fbm(octaves: 4, octaves: 9999) {}".to_string(),
+        "material \"ok\" { size: 256 } layer b = fbm(scale: 1, scale: 0) {}".to_string(),
+        "material \"ok\" { size: 256 } layer b = fbm(scale: 1, scale: NaN) {}".to_string(),
         "material \"ok\" { size: 256 } layer b = fbm(scale: 0) {}".to_string(),
         "material \"ok\" { size: 256 } layer b = fbm(scale: NaN) {}".to_string(),
         "material \"ok\" { size: 256 } layer b = fbm(scale: inf) {}".to_string(),
@@ -190,7 +203,9 @@ fn dsl_parser_strict_validation_and_bounds() {
         "material \"ok\" { size: 256 } layer b = fbm() { ramp(\"#zzzzzz\") }".to_string(),
         "material \"ok\" { size: 256 }".to_string(),
         "material \"unterminated".to_string(),
-        deep_script,
+        format!("material \"ok\" {{ size: 256 }} layer b = fbm() {{ mask: {} }}", deep_9_inv),
+        format!("material \"ok\" {{ size: 256 }} layer b = fbm() {{ mask: {} }}", mul_10),
+        format!("material \"ok\" {{ size: 256 }} layer b = fbm() {{ mask: {} }}", deep_16),
     ];
     for src in &bad_cases {
         let err = parse_script(src).expect_err(&format!("should fail: {}", src));
@@ -221,35 +236,48 @@ fn pbr_gates_catch_all_4_and_opposing_channel_seams() {
     }
     assert!(!run_gates_raw(sz, &albedo, &normal, &orm_flat, &height, false).passed);
 
-    // 2. Opposing-channel RGB seam: (224,32,128) vs (32,224,128) -> mean avg is identical, per-channel L1 = 0.502!
+    // 2. Opposing-channel RGB seam across left/right halves (base=0, pure per-channel L1 = 0.502!)
     let mut a_opp = albedo.clone();
     for y in 0..sz {
-        let l = (y * sz) * 3;
-        let r = (y * sz + sz - 1) * 3;
-        a_opp[l..l + 3].copy_from_slice(&[224, 32, 128]);
-        a_opp[r..r + 3].copy_from_slice(&[32, 224, 128]);
+        for x in 0..sz {
+            let p = (y * sz + x) * 3;
+            if x < sz / 2 {
+                a_opp[p..p + 3].copy_from_slice(&[224, 32, 128]);
+            } else {
+                a_opp[p..p + 3].copy_from_slice(&[32, 224, 128]);
+            }
+        }
     }
     let r_opp = run_gates_raw(sz, &a_opp, &normal, &orm, &height, false);
     assert!(!r_opp.gates.iter().find(|g| g.code == "PBR_SEAM_DISCONTINUITY").unwrap().passed);
     assert!(r_opp.max_seam_err > 0.45, "expected ~0.50 opposing-channel seam err, got {}", r_opp.max_seam_err);
 
-    // 3. Opposing-channel Normal seam: (192,64,218) vs (64,192,218)
+    // 3. Opposing-channel Normal seam across left/right halves (base=0, pure L1 = 0.335!)
     let mut n_opp = normal.clone();
     for y in 0..sz {
-        let l = (y * sz) * 3;
-        let r = (y * sz + sz - 1) * 3;
-        n_opp[l..l + 3].copy_from_slice(&[192, 64, 218]);
-        n_opp[r..r + 3].copy_from_slice(&[64, 192, 218]);
+        for x in 0..sz {
+            let p = (y * sz + x) * 3;
+            if x < sz / 2 {
+                n_opp[p..p + 3].copy_from_slice(&[192, 64, 218]);
+            } else {
+                n_opp[p..p + 3].copy_from_slice(&[64, 192, 218]);
+            }
+        }
     }
     let rn_opp = run_gates_raw(sz, &albedo, &n_opp, &orm, &height, false);
     assert!(!rn_opp.gates.iter().find(|g| g.code == "PBR_SEAM_DISCONTINUITY").unwrap().passed);
     assert!(rn_opp.max_seam_err > 0.30, "expected ~0.33 normal seam err, got {}", rn_opp.max_seam_err);
 
-    // 4. Alternating odd-row gray16 seam: 235/255 vs 35/255
+    // 4. Alternating odd-row gray16 seam across left/right halves (base=0, pure L1 = 0.392!)
     let mut h_odd = height.clone();
     for y in (1..sz).step_by(2) {
-        h_odd[y * sz] = ((235u32 * 65535) / 255) as u16;
-        h_odd[y * sz + sz - 1] = ((35u32 * 65535) / 255) as u16;
+        for x in 0..sz {
+            h_odd[y * sz + x] = if x < sz / 2 {
+                ((235u32 * 65535) / 255) as u16
+            } else {
+                ((35u32 * 65535) / 255) as u16
+            };
+        }
     }
     let rh = run_gates_raw(sz, &albedo, &normal, &orm, &h_odd, false);
     assert!(!rh.gates.iter().find(|g| g.code == "PBR_SEAM_DISCONTINUITY").unwrap().passed);
@@ -264,6 +292,31 @@ fn pbr_gates_catch_all_4_and_opposing_channel_seams() {
     let mut bad_n = normal.clone();
     bad_n[2] = 10;
     assert!(!run_gates_raw(sz, &albedo, &bad_n, &orm, &height, false).gates.iter().find(|g| g.code == "PBR_NORMAL_INVALID").unwrap().passed);
+
+    // 7. Localized 16-row seam burst on a 512px map (rows 160..176, opposing RGB peak 0.502, global mean ~0.0157!)
+    let bsz = 512usize;
+    let bn = bsz * bsz;
+    let mut ba = vec![128u8; bn * 3];
+    let mut bnorm = vec![128u8; bn * 3];
+    let mut borm = vec![128u8; bn * 3];
+    let bh = vec![32768u16; bn];
+    for i in 0..bn {
+        bnorm[i * 3 + 2] = 255;
+        borm[i * 3] = 255;
+        borm[i * 3 + 1] = if (i % bsz) < bsz / 2 { 100 } else { 180 };
+    }
+    for y in 160..176 {
+        for x in 0..4 {
+            let l = (y * bsz + x) * 3;
+            let r = (y * bsz + bsz - 1 - x) * 3;
+            ba[l..l + 3].copy_from_slice(&[224, 32, 128]);
+            ba[r..r + 3].copy_from_slice(&[32, 224, 128]);
+        }
+    }
+    let rb = run_gates_raw(bsz, &ba, &bnorm, &borm, &bh, false);
+    assert!(!rb.passed, "localized 16-row burst seam MUST fail!");
+    assert!(!rb.gates.iter().find(|g| g.code == "PBR_SEAM_DISCONTINUITY").unwrap().passed);
+    assert!(rb.max_seam_burst_8px > 0.45, "expected burst8 ~0.502, got {}", rb.max_seam_burst_8px);
 }
 
 #[test]
@@ -280,10 +333,20 @@ fn p0_1_out_of_root_symlink_check_and_spec_mismatch_rejected() {
     )
     .unwrap();
     assert_eq!(ok.get("result").unwrap().get("isError").unwrap().as_bool(), Some(false));
-    assert!(check_dir_contained(&mat_dir, Some(&root)).is_ok());
+    let outcome = check_dir_contained(&mat_dir, Some(&root)).unwrap();
+    assert_eq!(outcome.saved_verdict.as_deref(), Some("PASS"));
+    assert!(outcome.matches_saved_spec);
+
+    // Tamper saved verdict to FAIL while live PNGs still PASS -> matchesSavedSpec=false (P1-6)
+    let spec_orig = fs::read_to_string(mat_dir.join("material-spec.json")).unwrap();
+    let spec_bad_v = spec_orig.replace("\"verdict\": \"PASS\"", "\"verdict\": \"FAIL\"");
+    fs::write(mat_dir.join("material-spec.json"), &spec_bad_v).unwrap();
+    let drift = check_dir_contained(&mat_dir, Some(&root)).unwrap();
+    assert_eq!(drift.saved_verdict.as_deref(), Some("FAIL"));
+    assert!(drift.report.passed);
+    assert!(!drift.matches_saved_spec);
 
     // Tamper resolution mismatch in material-spec.json (P1-6)
-    let spec_orig = fs::read_to_string(mat_dir.join("material-spec.json")).unwrap();
     let spec_bad_res = spec_orig.replace("\"resolution\": 512", "\"resolution\": 2048");
     fs::write(mat_dir.join("material-spec.json"), &spec_bad_res).unwrap();
     assert!(check_dir(&mat_dir).is_err(), "resolution mismatch must fail");
@@ -357,6 +420,21 @@ fn p1_8_mcp_jsonrpc_hardening_and_containment() {
     }
 
     // Traversal & symlink rejection
+    // Traversal & float-size rejection (P1-1: 512.00000000000001 / 511.99999999999999 / 512.0)
+    for bad_sz in ["512.00000000000001", "511.99999999999999", "512.0", "512.5", "333"] {
+        let req = format!(
+            r#"{{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{{"name":"matforge_build","arguments":{{"preset":"wet_karst_cliff","out":"fsz","size":{},"render":false}}}}}}"#,
+            bad_sz
+        );
+        let r = mcp::handle_message(&req, &root).unwrap();
+        assert_eq!(
+            r.get("result").unwrap().get("isError").unwrap().as_bool(),
+            Some(true),
+            "float/non-pow2 size {} MUST be rejected!",
+            bad_sz
+        );
+    }
+
     let esc = mcp::handle_message(
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"matforge_build","arguments":{"preset":"wet_karst_cliff","out":"../escape","size":64,"render":false}}}"#,
         &root,
@@ -415,16 +493,17 @@ fn deterministic_seed_produces_byte_identical_outputs() {
 fn all_12_presets_pass_all_4_pbr_gates() {
     assert_eq!(PRESETS.len(), 12);
     for p in PRESETS {
-        let mut def = load_preset(p.name).unwrap();
-        // Verify every preset at its native 1024px production resolution
-        def.size = 1024;
-        let maps = evaluate(&def);
-        let report = check_maps(&maps);
-        assert!(
-            report.passed,
-            "preset '{}' failed PBR gates: {:?}",
-            p.name, report.gates
-        );
+        for &sz in &[512usize, 1024usize] {
+            let mut def = load_preset(p.name).unwrap();
+            def.size = sz;
+            let maps = evaluate(&def);
+            let report = check_maps(&maps);
+            assert!(
+                report.passed,
+                "preset '{}' at {}px failed PBR gates: {:?}",
+                p.name, sz, report.gates
+            );
+        }
     }
 
     // Smoke test triplanar sphere & tiled renderer

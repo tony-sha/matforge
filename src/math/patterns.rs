@@ -2,8 +2,8 @@ use std::f32::consts::{PI, TAU};
 
 use crate::material::{smoothstep, NormalConvention};
 use crate::math::noise::{
-    hash2_wrap, hash_to_f32, hash_u64, torus_fbm, torus_perlin, torus_ridged_fbm, torus_value,
-    torus_voronoi, torus_warp,
+    hash2_wrap, hash_to_f32, hash_u64, torus_fbm, torus_perlin, torus_ridged_fbm, torus_voronoi,
+    torus_warp,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -94,8 +94,9 @@ pub fn bricks(u: f32, v: f32, cols: i32, rows: i32, mortar: f32, warp: f32, seed
     let bevel = smoothstep(0.85, 2.9, edge_d);
 
     let stone_grain = torus_fbm(u, v, 10.0, 14.0, 3, seed ^ 0x42);
-    // Elongated horizontal travertine sedimentary pores
-    let pores = smoothstep(0.64, 0.84, torus_value(u, v, 18.0, 48.0, seed ^ 0x99));
+    // Elongated horizontal travertine sedimentary pores (smooth gradient noise — zero pixel-Tetris!)
+    let (pu, pv) = torus_warp(u, v, 8.0, 0.025, 2, seed ^ 0x99A1);
+    let pores = smoothstep(0.62, 0.80, torus_fbm(pu, pv, 12.0, 32.0, 2, seed ^ 0x99));
     let mortar_grain = torus_fbm(u, v, 24.0, 24.0, 2, seed ^ 0xCC) * 0.09;
 
     let tilt = ((fx - 0.5) * (cell_h - 0.5) + (fy - 0.5) * (cell_h2 - 0.5)) * 0.14;
@@ -337,7 +338,9 @@ pub fn metal_grain(u: f32, v: f32, scale: f32, mode: u8, seed: u64) -> PatternOu
             let macro_pat = torus_fbm(wu, wv, f * 3.0, f * 3.0, 4, seed ^ 0x55);
             let crevices = 1.0 - torus_ridged_fbm(wu, wv, f * 5.0, f * 5.0, 3, seed ^ 0x66);
             let fine_cast = torus_fbm(u, v, f * 12.0, f * 12.0, 3, seed ^ 0x77);
-            let micro_pits = smoothstep(0.68, 0.88, torus_value(u, v, f * 20.0, f * 20.0, seed ^ 0x88));
+            // Smooth domain-warped gradient pitting (zero blocky pixel-Tetris or sharp 8px seam bursts!)
+            let (pu, pv) = torus_warp(u, v, f * 4.0, 0.032, 2, seed ^ 0x88A1);
+            let micro_pits = smoothstep(0.62, 0.84, torus_fbm(pu, pv, f * 10.0, f * 10.0, 2, seed ^ 0x88));
 
             let patina_pool = ((1.0 - macro_pat) * 0.55 + crevices * 0.45 + micro_pits * 0.25).clamp(0.0, 1.0);
             let h = (0.50 + (macro_pat - 0.5) * 0.22 - crevices * 0.20 + (fine_cast - 0.5) * 0.12 - micro_pits * 0.10)
@@ -352,7 +355,7 @@ pub fn metal_grain(u: f32, v: f32, scale: f32, mode: u8, seed: u64) -> PatternOu
         _ => {
             // High-frequency unidirectional aerospace brushed titanium (scale >= 96 in brush axis!)
             let streak_hi = torus_fbm(u, v, 3.0, (f * 36.0).max(96.0), 3, seed ^ 0x717A);
-            let streak_ultra = torus_value(u, v, 2.0, (f * 64.0).max(128.0), seed ^ 0x9191);
+            let streak_ultra = torus_fbm(u, v, 2.0, (f * 48.0).max(96.0), 2, seed ^ 0x9191);
             let macro_sheen = torus_fbm(u, v, 6.0, 6.0, 2, seed ^ 0x3030);
             let diag_u = (u + v).rem_euclid(1.0);
             let diag_v = (v - u).rem_euclid(1.0);
@@ -380,17 +383,18 @@ pub fn cracks(u: f32, v: f32, cells: i32, width: f32, seed: u64) -> PatternOutpu
     let (w2u, w2v) = torus_warp(u, v, n as f32 * 2.0, 0.036, 2, seed ^ 0xD44D);
     let sub = torus_voronoi(w2u, w2v, n * 2, n * 2, 0.9, seed ^ 0x45);
 
-    let chip = (torus_fbm(u, v, n as f32 * 5.0, n as f32 * 5.0, 2, seed ^ 0x7171) - 0.5) * 0.024;
+    let chip = (torus_fbm(u, v, n as f32 * 5.0, n as f32 * 5.0, 2, seed ^ 0x7171) - 0.5) * 0.022;
     let w = width.clamp(0.015, 0.22);
-    let primary_crack = 1.0 - smoothstep(w * 0.20, w, vor.edge + chip);
-    let secondary_crack = (1.0 - smoothstep(w * 0.10, w * 0.44, sub.edge + chip * 0.5)) * 0.52;
+    // Flat-bottomed, eroded multi-pixel bevel on terracotta crack walls eliminates 1px V-pinch spikes
+    let primary_crack = 1.0 - smoothstep(w * 0.35, w * 1.45, vor.edge + chip);
+    let secondary_crack = (1.0 - smoothstep(w * 0.20, w * 0.72, sub.edge + chip * 0.5)) * 0.36;
     let crack = primary_crack.max(secondary_crack);
 
-    let curl = (-(vor.edge - w * 1.35).powi(2) * 28.0).exp() * smoothstep(w * 0.5, w * 1.2, vor.edge);
+    let curl = (-(vor.edge - w * 1.45).powi(2) * 24.0).exp() * smoothstep(w * 0.5, w * 1.25, vor.edge);
     let micro = torus_fbm(u, v, n as f32 * 6.0, n as f32 * 6.0, 3, seed ^ 0x5511);
 
-    let plate_h = 0.54 + curl * 0.22 + (vor.cell_hash - 0.5) * 0.12 + (micro - 0.5) * 0.18;
-    let h = (plate_h * (1.0 - crack * 0.86) + 0.06 * crack).clamp(0.0, 1.0);
+    let plate_h = 0.54 + curl * 0.18 + (vor.cell_hash - 0.5) * 0.10 + (micro - 0.5) * 0.16;
+    let h = (plate_h * (1.0 - crack * 0.72) + 0.12 * crack).clamp(0.0, 1.0);
 
     PatternOutput {
         height: h,
@@ -407,13 +411,15 @@ pub fn ceramic_glaze(u: f32, v: f32, crackle_cells: i32, seed: u64) -> PatternOu
     let c1 = torus_voronoi(wu, wv, n, n, 0.94, seed);
     let c2 = torus_voronoi(wu, wv, n * 2, n * 2, 0.92, seed ^ 0x5432);
 
-    // Delicate hairline kiln crazing (much finer than chunky Voronoi!)
-    let craze1 = 1.0 - smoothstep(0.004, 0.015, c1.edge);
-    let craze2 = (1.0 - smoothstep(0.003, 0.011, c2.edge)) * 0.55;
+    // Delicate hairline kiln crazing (smooth multi-pixel anti-aliased edge avoids 0.1225 roughness burst)
+    let craze1 = 1.0 - smoothstep(0.005, 0.022, c1.edge);
+    let craze2 = (1.0 - smoothstep(0.004, 0.015, c2.edge)) * 0.52;
     let craze = craze1.max(craze2);
 
     let pool = torus_fbm(u, v, 4.0, 4.0, 3, seed ^ 0x1010);
-    let speckle = smoothstep(0.87, 0.96, torus_value(u, v, 36.0, 36.0, seed ^ 0xF00D));
+    // Smooth organic kiln iron speckles (zero blocky pixel-Tetris at 400% zoom!)
+    let (su, sv) = torus_warp(u, v, 6.0, 0.03, 2, seed ^ 0xF011);
+    let speckle = smoothstep(0.76, 0.88, torus_fbm(su, sv, 22.0, 22.0, 2, seed ^ 0xF00D));
 
     let h = (0.58 + (pool - 0.5) * 0.09 - craze * 0.10 - speckle * 0.04).clamp(0.0, 1.0);
     PatternOutput {

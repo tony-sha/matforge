@@ -388,19 +388,25 @@ fn cmd_check(args: &[String]) -> i32 {
     // Check directory & all referenced PNGs against symlinks/escapes and spec consistency
     let check_res = check::check_dir_contained(dir, None);
     match check_res {
-        Ok((name, report)) => {
+        Ok(out) => {
+            let live = if out.report.passed { "PASS" } else { "FAIL" };
+            let saved_str = out.saved_verdict.clone().unwrap_or_else(|| "NONE".into());
             if as_json {
                 let mut m = BTreeMap::new();
-                m.insert("name".into(), Json::String(name));
-                m.insert(
-                    "verdict".into(),
-                    Json::String(if report.passed { "PASS" } else { "FAIL" }.into()),
-                );
-                m.insert("checks".into(), report.to_json());
+                m.insert("name".into(), Json::String(out.name));
+                m.insert("verdict".into(), Json::String(live.into()));
+                if let Some(sv) = out.saved_verdict {
+                    m.insert("savedVerdict".into(), Json::String(sv));
+                }
+                m.insert("matchesSavedSpec".into(), Json::Bool(out.matches_saved_spec));
+                m.insert("checks".into(), out.report.to_json());
                 print!("{}", Json::Object(m).to_pretty_string());
             } else {
-                println!("{}  verdict={}", name, if report.passed { "PASS" } else { "FAIL" });
-                for g in &report.gates {
+                println!(
+                    "{}  saved={}  live={}  matchesSavedSpec={}",
+                    out.name, saved_str, live, out.matches_saved_spec
+                );
+                for g in &out.report.gates {
                     println!(
                         "  [{}] {:<24} {:<10} ({})",
                         if g.passed { "PASS" } else { "FAIL" },
@@ -410,7 +416,7 @@ fn cmd_check(args: &[String]) -> i32 {
                     );
                 }
             }
-            if report.passed { 0 } else { 1 }
+            if out.report.passed { 0 } else { 1 }
         }
         Err(e) => {
             eprintln!("error: {}", e);
