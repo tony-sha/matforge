@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20, 22]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add wasm32-unknown-unknown target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Verify zero Cargo crates and zero npm dependencies
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const cargo = fs.readFileSync("Cargo.toml", "utf8");
+            const depsMatch = cargo.match(/\[dependencies\]([\s\S]*?)(\n\[|$)/);
+            if (!depsMatch) throw new Error("Missing [dependencies] section in Cargo.toml");
+            const depsBody = depsMatch[1].replace(/#.*$/gm, "").trim();
+            if (depsBody.length !== 0) throw new Error("Expected 0 Cargo dependencies, got:\n" + depsBody);
+            const lock = fs.readFileSync("Cargo.lock", "utf8");
+            const pkgs = [...lock.matchAll(/^name = "([^"]+)"$/gm)].map((m) => m[1]);
+            if (pkgs.length !== 1 || pkgs[0] !== "matforge") throw new Error("Unexpected Cargo.lock packages: " + pkgs.join(", "));
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            if (Object.keys(pkg.dependencies ?? {}).length !== 0) throw new Error("Expected 0 npm dependencies");
+            if (Object.keys(pkg.devDependencies ?? {}).length !== 0) throw new Error("Expected 0 npm devDependencies");
+            console.log("OK: 0 Cargo crates, 0 npm deps");
+          '
+
+      - name: Run Rust release tests
+        run: cargo test --release
+
+      - name: Build zero-import WASM core
+        run: node scripts/build-wasm.mjs
+
+      - name: Run WASM ABI smoke test
+        run: node tests/wasm-abi-smoke.mjs
+
+      - name: Run Node.js & release tests
+        run: node --test tests/node/*.test.mjs
+
+      - name: Verify npm package manifest
+        run: npm pack --dry-run

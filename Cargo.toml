@@ -5,6 +5,9 @@ edition = "2021"
 license = "MIT"
 description = "Zero-dependency pure-Rust headless procedural PBR material and seamless texture engine"
 authors = ["tony-sha <tony-sha@users.noreply.github.com>"]
+repository = "https://github.com/tony-sha/matforge"
+homepage = "https://tony-sha.github.io/matforge/"
+keywords = ["pbr", "procedural", "textures", "wasm", "gamedev"]
 
 [lib]
 name = "matforge"

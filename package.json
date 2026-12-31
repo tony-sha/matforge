@@ -5,6 +5,14 @@
   "license": "MIT",
   "description": "Zero-dependency headless procedural PBR material engine powered by pure-Rust WebAssembly.",
   "author": "tony-sha <tony-sha@users.noreply.github.com>",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tony-sha/matforge.git"
+  },
+  "homepage": "https://tony-sha.github.io/matforge/",
+  "bugs": {
+    "url": "https://github.com/tony-sha/matforge/issues"
+  },
   "keywords": [
     "pbr",
     "procedural",
@@ -32,11 +40,14 @@
     "dist/matforge.wasm",
     "skills/",
     "README.md",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
     "build:wasm": "node scripts/build-wasm.mjs",
-    "test:node": "node --test tests/node/wasm-cli.test.mjs"
+    "test:node": "node --test tests/node/wasm-cli.test.mjs tests/node/v010-release.test.mjs",
+    "test:release": "node --test tests/node/v010-release.test.mjs"
   },
   "dependencies": {},
   "devDependencies": {}

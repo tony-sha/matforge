@@ -7,6 +7,9 @@ description: Generate seamless procedural PBR texture sets (UE5, Unity, Godot, g
 
 Use `matforge` to create deterministic, physically grounded, toroidal-seamless PBR materials without Blender, Substance Designer, or a GPU. Works identically via the native Rust binary or `npx -y matforge` (Node `>= 20`, powered by `dist/matforge.wasm`).
 
+- Repository: https://github.com/tony-sha/matforge
+- Live 3D Studio (WebAssembly + WebGL2): https://tony-sha.github.io/matforge/
+
 ## Workflow
 
 1. Read the compact DSL spec (`<= 1,400` tokens):

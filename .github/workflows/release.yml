@@ -1,0 +1,103 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    name: Verify & Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add wasm32-unknown-unknown target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: Verify tag matches package.json and Cargo.toml versions
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.GITHUB_REF_NAME;
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const cargo = fs.readFileSync("Cargo.toml", "utf8");
+            const m = cargo.match(/^version\s*=\s*"([^"]+)"/m);
+            if (!m) throw new Error("Could not find version in Cargo.toml");
+            const cargoVersion = m[1];
+            if (tag !== `v${pkg.version}` || tag !== `v${cargoVersion}`) {
+              throw new Error(`Version mismatch: tag=${tag}, package.json=v${pkg.version}, Cargo.toml=v${cargoVersion}`);
+            }
+            console.log(`OK: ${tag} matches package.json and Cargo.toml`);
+          '
+
+      - name: Verify zero Cargo crates and zero npm dependencies
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const cargo = fs.readFileSync("Cargo.toml", "utf8");
+            const depsMatch = cargo.match(/\[dependencies\]([\s\S]*?)(\n\[|$)/);
+            if (!depsMatch) throw new Error("Missing [dependencies] section in Cargo.toml");
+            const depsBody = depsMatch[1].replace(/#.*$/gm, "").trim();
+            if (depsBody.length !== 0) throw new Error("Expected 0 Cargo dependencies");
+            const lock = fs.readFileSync("Cargo.lock", "utf8");
+            const pkgs = [...lock.matchAll(/^name = "([^"]+)"$/gm)].map((m) => m[1]);
+            if (pkgs.length !== 1 || pkgs[0] !== "matforge") throw new Error("Unexpected Cargo.lock packages: " + pkgs.join(", "));
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            if (Object.keys(pkg.dependencies ?? {}).length !== 0) throw new Error("Expected 0 npm dependencies");
+            if (Object.keys(pkg.devDependencies ?? {}).length !== 0) throw new Error("Expected 0 npm devDependencies");
+            console.log("OK: 0 Cargo crates, 0 npm deps");
+          '
+
+      - name: Run Rust release tests
+        run: cargo test --release
+
+      - name: Build zero-import WASM core
+        run: node scripts/build-wasm.mjs
+
+      - name: Run WASM ABI smoke test
+        run: node tests/wasm-abi-smoke.mjs
+
+      - name: Run Node.js & release tests
+        run: node --test tests/node/*.test.mjs
+
+      - name: Dry-run npm package
+        run: npm pack --dry-run
+
+      - name: Publish to npm (when NPM_TOKEN is configured)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            npm publish --provenance --access public
+          else
+            echo "::notice::NPM_TOKEN secret is not configured; skipping npm publish."
+          fi
+
+      - name: Create GitHub Release (if missing)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "GitHub Release ${TAG} already exists; skipping creation."
+          else
+            gh release create "${TAG}" --title "${TAG}" --generate-notes --verify-tag
+          fi
