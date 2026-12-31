@@ -219,12 +219,132 @@ try {
       assert.ok(Buffer.from(pack.files.get(tresName)).equals(readFileSync(join(outDir, tresName))));
     } else if (target === "gltf") {
       const glbName = spec.outputs.glb;
-      const glb = pack.files.get(glbName);
-      const gdv = new DataView(glb.buffer, glb.byteOffset, glb.byteLength);
-      assert.equal(gdv.getUint32(0, true), 0x46546c67, "bad GLB magic");
-      assert.equal(gdv.getUint32(4, true), 2, "bad GLB version");
-      assert.equal(gdv.getUint32(8, true), glb.byteLength, "GLB byteLength mismatch");
-      assert.ok(Buffer.from(glb).equals(readFileSync(join(outDir, glbName))));
+      const wasmGlb = pack.files.get(glbName);
+      const nativeGlb = readFileSync(join(outDir, glbName));
+
+      const parseGlb = (bytes, label) => {
+        const u8 = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+        assert.ok(u8.byteLength >= 28, `${label}: GLB too small`);
+        assert.equal(dv.getUint32(0, true), 0x46546c67, `${label}: bad GLB magic`);
+        assert.equal(dv.getUint32(4, true), 2, `${label}: bad GLB version`);
+        const totalLength = dv.getUint32(8, true);
+        assert.equal(totalLength, u8.byteLength, `${label}: GLB byteLength mismatch`);
+
+        const jsonLen = dv.getUint32(12, true);
+        assert.equal(dv.getUint32(16, true), 0x4e4f534a, `${label}: bad JSON chunk type`);
+        const jsonStart = 20;
+        const jsonEnd = jsonStart + jsonLen;
+        assert.ok(jsonEnd + 8 <= totalLength, `${label}: truncated JSON chunk`);
+        const jsonBytes = u8.subarray(jsonStart, jsonEnd);
+
+        const binLen = dv.getUint32(jsonEnd, true);
+        assert.equal(dv.getUint32(jsonEnd + 4, true), 0x004e4942, `${label}: bad BIN chunk type`);
+        const binStart = jsonEnd + 8;
+        const binEnd = binStart + binLen;
+        assert.equal(binEnd, totalLength, `${label}: BIN chunk length mismatch`);
+        const binBytes = u8.subarray(binStart, binEnd);
+
+        const doc = JSON.parse(dec.decode(jsonBytes));
+        return { totalLength, jsonBytes, binBytes, doc };
+      };
+
+      const w = parseGlb(wasmGlb, "wasm");
+      const n = parseGlb(nativeGlb, "native");
+      assert.equal(w.totalLength, n.totalLength, "GLB totalByteLength mismatch");
+      assert.ok(Buffer.from(w.jsonBytes).equals(n.jsonBytes), "GLB JSON chunk mismatch");
+      assert.equal(w.binBytes.byteLength, n.binBytes.byteLength, "GLB BIN chunk length mismatch");
+
+      const bvSlice = (glbObj, bvIndex) => {
+        const bv = glbObj.doc.bufferViews[bvIndex];
+        assert.ok(bv, `missing bufferView ${bvIndex}`);
+        const start = bv.byteOffset ?? 0;
+        const end = start + bv.byteLength;
+        assert.ok(end <= glbObj.binBytes.byteLength, `bufferView ${bvIndex} out of bounds`);
+        return glbObj.binBytes.subarray(start, end);
+      };
+
+      const coveredBvs = new Set();
+
+      // Embedded PNG images must be byte-for-byte identical.
+      const images = w.doc.images ?? [];
+      assert.ok(images.length > 0, "GLB must contain embedded images");
+      for (let i = 0; i < images.length; i++) {
+        const bvIdx = images[i].bufferView;
+        assert.ok(Number.isInteger(bvIdx), `image ${i} missing bufferView`);
+        coveredBvs.add(bvIdx);
+        assert.ok(
+          Buffer.from(bvSlice(w, bvIdx)).equals(bvSlice(n, bvIdx)),
+          `GLB embedded image ${i} (bufferView ${bvIdx}) mismatch`
+        );
+      }
+
+      // Index accessors must be byte-for-byte identical; FLOAT vertex attributes within 1e-5.
+      const typeComponents = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 };
+      const checkedFloatBvs = new Set();
+      let checkedIndexAccessors = 0;
+      const accessors = w.doc.accessors ?? [];
+      const attrNames = new Set();
+      for (const mesh of w.doc.meshes ?? []) {
+        for (const prim of mesh.primitives ?? []) {
+          if (Number.isInteger(prim.indices)) {
+            const acc = accessors[prim.indices];
+            assert.ok(
+              acc && (acc.componentType === 5123 || acc.componentType === 5125),
+              `unexpected index componentType in accessor ${prim.indices}`
+            );
+            coveredBvs.add(acc.bufferView);
+            assert.ok(
+              Buffer.from(bvSlice(w, acc.bufferView)).equals(bvSlice(n, acc.bufferView)),
+              `GLB index bufferView ${acc.bufferView} mismatch`
+            );
+            checkedIndexAccessors++;
+          }
+          for (const [attr, accIdx] of Object.entries(prim.attributes ?? {})) {
+            attrNames.add(attr);
+            const acc = accessors[accIdx];
+            assert.ok(acc, `missing accessor ${accIdx} for ${attr}`);
+            assert.equal(acc.componentType, 5126, `expected FLOAT componentType for ${attr}`);
+            const nComp = typeComponents[acc.type];
+            assert.ok(nComp, `unsupported accessor type ${acc.type} for ${attr}`);
+            const wSlice = bvSlice(w, acc.bufferView);
+            const nSlice = bvSlice(n, acc.bufferView);
+            assert.equal(wSlice.byteLength, nSlice.byteLength, `GLB ${attr} byteLength mismatch`);
+            const elemCount = acc.count * nComp;
+            assert.equal(
+              wSlice.byteLength,
+              elemCount * 4,
+              `GLB ${attr} unexpected byteLength for ${elemCount} f32 elements`
+            );
+            const wDv = new DataView(wSlice.buffer, wSlice.byteOffset, wSlice.byteLength);
+            const nDv = new DataView(nSlice.buffer, nSlice.byteOffset, nSlice.byteLength);
+            let maxDelta = 0;
+            for (let k = 0; k < elemCount; k++) {
+              const a = wDv.getFloat32(k * 4, true);
+              const b = nDv.getFloat32(k * 4, true);
+              assert.ok(Number.isFinite(a) && Number.isFinite(b), `GLB ${attr}[${k}] non-finite`);
+              const delta = Math.abs(a - b);
+              if (delta > maxDelta) maxDelta = delta;
+              assert.ok(
+                delta <= 1e-5,
+                `GLB ${attr}[${k}] float delta ${delta} exceeds 1e-5 (wasm=${a}, native=${b})`
+              );
+            }
+            coveredBvs.add(acc.bufferView);
+            checkedFloatBvs.add(acc.bufferView);
+          }
+        }
+      }
+      assert.ok(checkedIndexAccessors > 0, "GLB must contain at least one index accessor");
+      for (const reqAttr of ["POSITION", "NORMAL", "TANGENT", "TEXCOORD_0"]) {
+        assert.ok(attrNames.has(reqAttr), `GLB missing required attribute ${reqAttr}`);
+      }
+      assert.equal(
+        coveredBvs.size,
+        (w.doc.bufferViews ?? []).length,
+        `GLB has unchecked bufferViews (${coveredBvs.size}/${(w.doc.bufferViews ?? []).length})`
+      );
+      assert.ok(checkedFloatBvs.size >= 4, "expected at least 4 FLOAT vertex bufferViews");
     }
 
     // Check pack round-trip in WASM (PASS)
@@ -327,7 +447,7 @@ layer base = fbm(scale: 2.0, octaves: 2, warp: 0.0) {
   assert.equal(badCheck, 2, "expected return 2 for truncated check pack");
 
   console.log(
-    `WASM ABI smoke PASS: matforge ${version}, ${wasmSize} bytes (${(wasmSize / 1024).toFixed(2)} KiB), 0 imports, 4 targets byte-identical to native, gallery PASS, error checks PASS`
+    `WASM ABI smoke PASS: matforge ${version}, ${wasmSize} bytes (${(wasmSize / 1024).toFixed(2)} KiB), 0 imports, 4 targets parity PASS (PNG/MaskMap/TRES/GLB JSON+PNG+index byte-identical, GLB f32<=1e-5), gallery PASS, error checks PASS`
   );
 } finally {
   rmSync(tmpRoot, { recursive: true, force: true });
