@@ -421,6 +421,95 @@ pub fn render_sphere_rgb8(maps: &MaterialMaps, dim: usize) -> Vec<u8> {
     let fov_scale = 0.58f32;
     let triplanar_scale = 0.56f32;
 
+    let run_chunk = |y_start: usize, chunk: &mut [u8]| {
+        let rows = chunk.len() / (dim * 3);
+        for ry in 0..rows {
+            let py = y_start + ry;
+            for px in 0..dim {
+                // Fast path: check bounding circle to skip 16x SSAA on empty background corners
+                let cx = (px as f32 + 0.5) / dim as f32 * 2.0 - 1.0;
+                let cy = 1.0 - (py as f32 + 0.5) / dim as f32 * 2.0;
+                let near_sphere = (cx * cx + (cy - 0.06).powi(2)) < 0.72;
+                let samples: &[(f32, f32)] = if near_sphere {
+                    &SSAA_4X4
+                } else {
+                    &[(0.5, 0.5)]
+                };
+
+                let mut acc = [0.0f32; 3];
+                for &(ox, oy) in samples {
+                    let fx = (px as f32 + ox) / dim as f32;
+                    let fy = (py as f32 + oy) / dim as f32;
+                    let ndc_x = fx * 2.0 - 1.0;
+                    let ndc_y = 1.0 - fy * 2.0;
+
+                    let ro: Vec3 = [0.0, 0.0, cam_z];
+                    let rd = normalize([ndc_x * fov_scale, ndc_y * fov_scale, -1.0]);
+                    let oc: Vec3 = [ro[0], ro[1] - sphere_center_y, ro[2]];
+                    let b = dot(oc, rd);
+                    let c = dot(oc, oc) - radius * radius;
+                    let disc = b * b - c;
+
+                    let bg = backdrop_color(ndc_x, ndc_y);
+                    let mut col = bg;
+
+                    // Grounded dark studio cyclorama floor + tight contact occlusion shadow
+                    if rd[1] < -0.01 {
+                        let floor_y = sphere_center_y - radius - 0.015;
+                        let t_floor = (floor_y - ro[1]) / rd[1];
+                        if t_floor > 0.0 && t_floor < 14.0 {
+                            let fxw = ro[0] + rd[0] * t_floor;
+                            let fzw = ro[2] + rd[2] * t_floor;
+                            let r2 = fxw * fxw + fzw * fzw;
+                            let edge_fade = smooth(0.98, 0.50, ndc_x.abs().max((-ndc_y).max(0.0)));
+                            let fade = (-r2 * 0.42).exp() * edge_fade;
+                            let floor_base = lerp_v(bg, [0.068, 0.078, 0.094], fade * 0.64);
+                            let sxw = fxw - 0.22;
+                            let szw = fzw + 0.16;
+                            let contact = (-r2 * 5.2).exp() * 0.88 * edge_fade;
+                            let cast = (-(sxw * sxw * 0.85 + szw * szw * 1.15) * 1.75).exp()
+                                * 0.56
+                                * edge_fade;
+                            let shadow = (1.0 - contact.max(cast)).clamp(0.08, 1.0);
+                            col = mul(floor_base, shadow);
+                        }
+                    }
+
+                    if disc >= 0.0 {
+                        let t = -b - disc.sqrt();
+                        if t > 0.0 {
+                            let hit = add(ro, mul(rd, t));
+                            let gn = normalize(sub(hit, [0.0, sphere_center_y, 0.0]));
+                            let v = mul(rd, -1.0);
+
+                            let (albedo, n_world, ao, rough, metal) =
+                                sampler.sample_triplanar(gn, triplanar_scale);
+
+                            // Slight bottom hemisphere contact bounce attenuation grounds the sphere!
+                            let ground_ao = smooth(-0.98, -0.35, gn[1]) * 0.52 + 0.48;
+                            col = shade_pbr(n_world, v, albedo, rough, metal, ao * ground_ao);
+
+                            // Upper-hemisphere masked Fresnel rim (ZERO glowing bottom halo!)
+                            let upper_mask = smooth(-0.08, 0.45, gn[1]);
+                            let rim_f = (1.0 - dot(gn, v).max(0.0)).powi(4);
+                            col = add(col, mul([0.20, 0.25, 0.34], rim_f * upper_mask * 0.28));
+                        }
+                    }
+
+                    acc = add(acc, col);
+                }
+
+                let avg = mul(acc, 1.0 / samples.len() as f32);
+                let srgb = to_srgb_u8(avg);
+                let o = (ry * dim + px) * 3;
+                chunk[o] = srgb[0];
+                chunk[o + 1] = srgb[1];
+                chunk[o + 2] = srgb[2];
+            }
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
     std::thread::scope(|scope| {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -431,92 +520,12 @@ pub fn render_sphere_rgb8(maps: &MaterialMaps, dim: usize) -> Vec<u8> {
 
         for (ti, chunk) in chunks.into_iter().enumerate() {
             let y_start = ti * chunk_rows;
-            scope.spawn(move || {
-                let rows = chunk.len() / (dim * 3);
-                for ry in 0..rows {
-                    let py = y_start + ry;
-                    for px in 0..dim {
-                        // Fast path: check bounding circle to skip 16x SSAA on empty background corners
-                        let cx = (px as f32 + 0.5) / dim as f32 * 2.0 - 1.0;
-                        let cy = 1.0 - (py as f32 + 0.5) / dim as f32 * 2.0;
-                        let near_sphere = (cx * cx + (cy - 0.06).powi(2)) < 0.72;
-                        let samples: &[(f32, f32)] = if near_sphere {
-                            &SSAA_4X4
-                        } else {
-                            &[(0.5, 0.5)]
-                        };
-
-                        let mut acc = [0.0f32; 3];
-                        for &(ox, oy) in samples {
-                            let fx = (px as f32 + ox) / dim as f32;
-                            let fy = (py as f32 + oy) / dim as f32;
-                            let ndc_x = fx * 2.0 - 1.0;
-                            let ndc_y = 1.0 - fy * 2.0;
-
-                            let ro: Vec3 = [0.0, 0.0, cam_z];
-                            let rd = normalize([ndc_x * fov_scale, ndc_y * fov_scale, -1.0]);
-                            let oc: Vec3 = [ro[0], ro[1] - sphere_center_y, ro[2]];
-                            let b = dot(oc, rd);
-                            let c = dot(oc, oc) - radius * radius;
-                            let disc = b * b - c;
-
-                            let bg = backdrop_color(ndc_x, ndc_y);
-                            let mut col = bg;
-
-                            // Grounded dark studio cyclorama floor + tight contact occlusion shadow
-                            if rd[1] < -0.01 {
-                                let floor_y = sphere_center_y - radius - 0.015;
-                                let t_floor = (floor_y - ro[1]) / rd[1];
-                                if t_floor > 0.0 && t_floor < 14.0 {
-                                    let fxw = ro[0] + rd[0] * t_floor;
-                                    let fzw = ro[2] + rd[2] * t_floor;
-                                    let r2 = fxw * fxw + fzw * fzw;
-                                    let fade = (-r2 * 0.36).exp();
-                                    let floor_base = lerp_v(bg, [0.068, 0.078, 0.094], fade * 0.68);
-                                    let sxw = fxw - 0.22;
-                                    let szw = fzw + 0.16;
-                                    let contact = (-r2 * 5.2).exp() * 0.88;
-                                    let cast = (-(sxw * sxw * 0.85 + szw * szw * 1.15) * 1.75).exp() * 0.56;
-                                    let shadow = (1.0 - contact.max(cast)).clamp(0.08, 1.0);
-                                    col = mul(floor_base, shadow);
-                                }
-                            }
-
-                            if disc >= 0.0 {
-                                let t = -b - disc.sqrt();
-                                if t > 0.0 {
-                                    let hit = add(ro, mul(rd, t));
-                                    let gn = normalize(sub(hit, [0.0, sphere_center_y, 0.0]));
-                                    let v = mul(rd, -1.0);
-
-                                    let (albedo, n_world, ao, rough, metal) =
-                                        sampler.sample_triplanar(gn, triplanar_scale);
-
-                                    // Slight bottom hemisphere contact bounce attenuation grounds the sphere!
-                                    let ground_ao = smooth(-0.98, -0.35, gn[1]) * 0.52 + 0.48;
-                                    col = shade_pbr(n_world, v, albedo, rough, metal, ao * ground_ao);
-
-                                    // Upper-hemisphere masked Fresnel rim (ZERO glowing bottom halo!)
-                                    let upper_mask = smooth(-0.08, 0.45, gn[1]);
-                                    let rim_f = (1.0 - dot(gn, v).max(0.0)).powi(4);
-                                    col = add(col, mul([0.20, 0.25, 0.34], rim_f * upper_mask * 0.28));
-                                }
-                            }
-
-                            acc = add(acc, col);
-                        }
-
-                        let avg = mul(acc, 1.0 / samples.len() as f32);
-                        let srgb = to_srgb_u8(avg);
-                        let o = (ry * dim + px) * 3;
-                        chunk[o] = srgb[0];
-                        chunk[o + 1] = srgb[1];
-                        chunk[o + 2] = srgb[2];
-                    }
-                }
-            });
+            scope.spawn(move || run_chunk(y_start, chunk));
         }
     });
+
+    #[cfg(target_arch = "wasm32")]
+    run_chunk(0, &mut rgb);
 
     rgb
 }
@@ -527,6 +536,28 @@ pub fn render_tiled_2x2_rgb8(maps: &MaterialMaps, dim: usize) -> Vec<u8> {
     let sampler = Sampler::new(maps);
     let v_dir = normalize([0.0, 0.08, 1.0]);
 
+    let run_chunk = |y_start: usize, chunk: &mut [u8]| {
+        let rows = chunk.len() / (dim * 3);
+        for ry in 0..rows {
+            let py = y_start + ry;
+            let v = (py as f32 + 0.5) / dim as f32 * 2.0;
+            for px in 0..dim {
+                let u = (px as f32 + 0.5) / dim as f32 * 2.0;
+                let (albedo, nt, ao, rough, metal) = sampler.sample_all(u, v);
+                let lx = (px as f32 / dim as f32 - 0.5) * 0.22;
+                let ly = (0.5 - py as f32 / dim as f32) * 0.22;
+                let lv = normalize([v_dir[0] - lx, v_dir[1] - ly, v_dir[2]]);
+                let col = shade_pbr(nt, lv, albedo, rough, metal, ao);
+                let srgb = to_srgb_u8(col);
+                let o = (ry * dim + px) * 3;
+                chunk[o] = srgb[0];
+                chunk[o + 1] = srgb[1];
+                chunk[o + 2] = srgb[2];
+            }
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
     std::thread::scope(|scope| {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -537,28 +568,12 @@ pub fn render_tiled_2x2_rgb8(maps: &MaterialMaps, dim: usize) -> Vec<u8> {
 
         for (ti, chunk) in chunks.into_iter().enumerate() {
             let y_start = ti * chunk_rows;
-            scope.spawn(move || {
-                let rows = chunk.len() / (dim * 3);
-                for ry in 0..rows {
-                    let py = y_start + ry;
-                    let v = (py as f32 + 0.5) / dim as f32 * 2.0;
-                    for px in 0..dim {
-                        let u = (px as f32 + 0.5) / dim as f32 * 2.0;
-                        let (albedo, nt, ao, rough, metal) = sampler.sample_all(u, v);
-                        let lx = (px as f32 / dim as f32 - 0.5) * 0.22;
-                        let ly = (0.5 - py as f32 / dim as f32) * 0.22;
-                        let lv = normalize([v_dir[0] - lx, v_dir[1] - ly, v_dir[2]]);
-                        let col = shade_pbr(nt, lv, albedo, rough, metal, ao);
-                        let srgb = to_srgb_u8(col);
-                        let o = (ry * dim + px) * 3;
-                        chunk[o] = srgb[0];
-                        chunk[o + 1] = srgb[1];
-                        chunk[o + 2] = srgb[2];
-                    }
-                }
-            });
+            scope.spawn(move || run_chunk(y_start, chunk));
         }
     });
+
+    #[cfg(target_arch = "wasm32")]
+    run_chunk(0, &mut rgb);
 
     rgb
 }
@@ -650,7 +665,7 @@ pub fn render_quad_rgb8(
     let gw = 304;
     let gh = 174;
     canvas.fill_round_rect(gx, gy, gw, gh, 6.0, [20, 25, 32]);
-    canvas.draw_rect_border(gx, gy, gw, gh, [46, 56, 70]);
+    canvas.draw_round_rect_border(gx, gy, gw, gh, 6.0, [46, 56, 70]);
     canvas.draw_vector_text((gx + 14) as f32, (gy + 11) as f32, 10.5, 1.35, "PBR QUANTITATIVE GATES", [226, 234, 244]);
     canvas.fill_rect(gx + 14, gy + 28, gw - 28, 1, [44, 54, 68]);
 
@@ -736,11 +751,13 @@ pub fn render_gallery_12_rgb8(items: &[(&MaterialMaps, &CheckReport, &[u8])]) ->
 
     let cols = 4usize;
     let cell_w = 374usize;
-    let cell_h = 380usize;
+    let cell_h = 384usize;
     let gap_x = 14usize;
-    let gap_y = 14usize;
+    let gap_y = 12usize;
     let margin_x = (W - (cols * cell_w + (cols - 1) * gap_x)) / 2;
-    let margin_y = 90usize;
+    let margin_y = 84usize;
+    let card_bg = [18, 23, 30];
+    let card_border = [38, 46, 58];
 
     for (i, (maps, report, sphere_rgb)) in items.iter().take(12).enumerate() {
         let col = i % cols;
@@ -748,29 +765,30 @@ pub fn render_gallery_12_rgb8(items: &[(&MaterialMaps, &CheckReport, &[u8])]) ->
         let x = margin_x + col * (cell_w + gap_x);
         let y = margin_y + row * (cell_h + gap_y);
 
-        canvas.fill_round_rect(x, y, cell_w, cell_h, 8.0, [18, 23, 30]);
-        canvas.draw_rect_border(x, y, cell_w, cell_h, [38, 46, 58]);
+        canvas.fill_round_rect(x, y, cell_w, cell_h, 8.0, card_bg);
 
         let src_dim = ((sphere_rgb.len() / 3) as f64).sqrt().round() as usize;
-        let img_sz = 330usize;
+        let img_sz = 318usize;
         let ix = x + (cell_w - img_sz) / 2;
         let iy = y + 8;
-        canvas.blit_resized(sphere_rgb, src_dim, src_dim, ix, iy, img_sz, img_sz);
+        canvas.blit_resized_feathered(sphere_rgb, src_dim, src_dim, ix, iy, img_sz, img_sz, 30.0);
+
+        canvas.draw_round_rect_border(x, y, cell_w, cell_h, 8.0, card_border);
 
         let label = maps.name.to_ascii_uppercase();
-        canvas.draw_vector_text((x + 18) as f32, (y + cell_h - 33) as f32, 11.5, 1.45, &label, [234, 240, 248]);
+        canvas.draw_vector_text((x + 18) as f32, (y + cell_h - 44) as f32, 11.5, 1.45, &label, [234, 240, 248]);
         let sub = format!(
             "{}  ·  SEAM {:.4}",
             maps.surface_type.as_str().to_ascii_uppercase(),
             report.max_seam_err
         );
-        canvas.draw_vector_text((x + 18) as f32, (y + cell_h - 16) as f32, 9.2, 1.1, &sub, [136, 150, 170]);
+        canvas.draw_vector_text((x + 18) as f32, (y + cell_h - 24) as f32, 9.2, 1.1, &sub, [136, 150, 170]);
 
         let dot_c = if report.passed { [52, 206, 118] } else { [228, 72, 72] };
-        canvas.fill_circle((x + cell_w - 58) as f32, (y + cell_h - 27) as f32, 4.0, dot_c);
+        canvas.fill_circle((x + cell_w - 58) as f32, (y + cell_h - 38) as f32, 4.0, dot_c);
         canvas.draw_vector_text(
             (x + cell_w - 49) as f32,
-            (y + cell_h - 32) as f32,
+            (y + cell_h - 43) as f32,
             10.0,
             1.35,
             if report.passed { "PASS" } else { "FAIL" },
@@ -851,6 +869,105 @@ impl Canvas {
             for px in x0..x1 {
                 let d = ((px as f32 + 0.5) - cx).hypot((py as f32 + 0.5) - cy) - r;
                 self.blend_px(px, py, c, (0.5 - d).clamp(0.0, 1.0));
+            }
+        }
+    }
+
+    fn draw_round_rect_border(
+        &mut self,
+        x: usize,
+        y: usize,
+        rw: usize,
+        rh: usize,
+        r: f32,
+        c: [u8; 3],
+    ) {
+        if rw == 0 || rh == 0 {
+            return;
+        }
+        let x0 = x as f32;
+        let y0 = y as f32;
+        let hw = rw as f32 * 0.5;
+        let hh = rh as f32 * 0.5;
+        let cx = x0 + hw;
+        let cy = y0 + hh;
+        let r = r.min(hw).min(hh);
+        let y_end = (y + rh + 1).min(self.h);
+        let x_end = (x + rw + 1).min(self.w);
+        for py in y..y_end {
+            for px in x..x_end {
+                let dx = ((px as f32 + 0.5) - cx).abs() - (hw - r);
+                let dy = ((py as f32 + 0.5) - cy).abs() - (hh - r);
+                let d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+                // Crisp 1px anti-aliased stroke aligned cleanly inside the rounded perimeter
+                let outer = (0.5 - d).clamp(0.0, 1.0);
+                let inner = (d + 1.5).clamp(0.0, 1.0);
+                let a = outer * inner;
+                if a > 0.004 {
+                    self.blend_px(px, py, c, a);
+                }
+            }
+        }
+    }
+
+    fn blit_resized_feathered(
+        &mut self,
+        src: &[u8],
+        sw: usize,
+        sh: usize,
+        dx: usize,
+        dy: usize,
+        dw: usize,
+        dh: usize,
+        feather_px: f32,
+    ) {
+        if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+            return;
+        }
+        let sample_ch = |sx: f32, sy: f32, ch: usize| -> f32 {
+            let x0 = (sx.floor() as isize).clamp(0, sw as isize - 1) as usize;
+            let y0 = (sy.floor() as isize).clamp(0, sh as isize - 1) as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let y1 = (y0 + 1).min(sh - 1);
+            let fx = sx - sx.floor();
+            let fy = sy - sy.floor();
+            let i00 = (y0 * sw + x0) * 3 + ch;
+            let i10 = (y0 * sw + x1) * 3 + ch;
+            let i01 = (y1 * sw + x0) * 3 + ch;
+            let i11 = (y1 * sw + x1) * 3 + ch;
+            let top = src[i00] as f32 * (1.0 - fx) + src[i10] as f32 * fx;
+            let bot = src[i01] as f32 * (1.0 - fx) + src[i11] as f32 * fx;
+            top * (1.0 - fy) + bot * fy
+        };
+
+        let f_edge = feather_px.max(1.0);
+        let f_bot = (feather_px * 1.25).max(1.0);
+        for py in 0..dh {
+            if dy + py >= self.h {
+                break;
+            }
+            let sy = ((py as f32 + 0.5) * sh as f32 / dh as f32) - 0.5;
+            let dt = py as f32 / f_edge;
+            let db = (dh as f32 - 1.0 - py as f32) / f_bot;
+            let ay = smooth(0.0, 1.0, dt) * smooth(0.0, 1.0, db);
+            for px in 0..dw {
+                if dx + px >= self.w {
+                    break;
+                }
+                let sx = ((px as f32 + 0.5) * sw as f32 / dw as f32) - 0.5;
+                let dl = px as f32 / f_edge;
+                let dr = (dw as f32 - 1.0 - px as f32) / f_edge;
+                let ax = smooth(0.0, 1.0, dl) * smooth(0.0, 1.0, dr);
+                let alpha = ax * ay;
+                if alpha <= 0.001 {
+                    continue;
+                }
+                let col = [
+                    sample_ch(sx.max(0.0), sy.max(0.0), 0).round().clamp(0.0, 255.0) as u8,
+                    sample_ch(sx.max(0.0), sy.max(0.0), 1).round().clamp(0.0, 255.0) as u8,
+                    sample_ch(sx.max(0.0), sy.max(0.0), 2).round().clamp(0.0, 255.0) as u8,
+                ];
+                self.blend_px(dx + px, dy + py, col, alpha);
             }
         }
     }

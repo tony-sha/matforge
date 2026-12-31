@@ -8,6 +8,7 @@ use std::time::Instant;
 use matforge::check;
 use matforge::dsl::{self, MAX_SCRIPT_BYTES, SPEC_TEXT};
 use matforge::eval;
+use matforge::export::{self, TargetEngine};
 use matforge::json::Json;
 use matforge::material::NormalConvention;
 use matforge::mcp;
@@ -55,7 +56,7 @@ USAGE:
   matforge --version
   matforge spec
   matforge presets [--json]
-  matforge build (<file.mf> | --preset <name>) --out <dir> [--size 64..4096] [--seed <u64>] [--normal|--normal-convention dx|gl] [--no-render] [--json]
+  matforge build (<file.mf> | --preset <name>) --out <dir> [--size 64..4096] [--seed <u64>] [--target ue5|unity|godot|gltf] [--normal|--normal-convention dx|gl] [--no-render] [--json]
   matforge check --dir <outDir> [--json]
   matforge gallery --out <dir> [--size 64..4096] [--json]
   matforge mcp --root <dir>
@@ -97,6 +98,7 @@ fn cmd_build(args: &[String]) -> i32 {
     let mut size_override: Option<usize> = None;
     let mut seed_override: Option<u64> = None;
     let mut normal_override: Option<NormalConvention> = None;
+    let mut target = TargetEngine::Ue5;
     let mut do_render = true;
     let mut as_json = false;
 
@@ -160,6 +162,23 @@ fn cmd_build(args: &[String]) -> i32 {
                     Some(c) => normal_override = Some(c),
                     None => {
                         eprintln!("error: invalid --normal '{}' (use dx or gl)", args[i]);
+                        return 2;
+                    }
+                }
+            }
+            "--target" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: INVALID_TARGET: --target requires ue5, unity, godot, or gltf");
+                    return 2;
+                }
+                match TargetEngine::parse(&args[i]) {
+                    Some(t) => target = t,
+                    None => {
+                        eprintln!(
+                            "error: INVALID_TARGET: '{}' (use ue5, unity, godot, or gltf)",
+                            args[i]
+                        );
                         return 2;
                     }
                 }
@@ -250,90 +269,43 @@ fn cmd_build(args: &[String]) -> i32 {
     if let Some(sd) = seed_override {
         def.seed = sd;
     }
-    if let Some(nc) = normal_override {
-        def.normal_convention = nc;
-    }
+    def.normal_convention =
+        export::resolve_normal_convention(target, normal_override, def.normal_convention);
 
     let t0 = Instant::now();
     let maps = eval::evaluate(&def);
     let gen_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let report = check::check_maps(&maps);
-
-    let sz = maps.size as u32;
-    let encode_and_write = |filename: &str, bytes: Result<Vec<u8>, png::PngError>| -> Result<(), String> {
-        let data = bytes.map_err(|e| e.to_string())?;
-        path_guard::safe_write_file(&out, filename, &data).map_err(|e| e.to_string())?;
-        Ok(())
-    };
 
     let t_enc = Instant::now();
-    if let Err(e) = encode_and_write(
-        &format!("{}_albedo.png", maps.name),
-        png::encode_rgb8(sz, sz, &maps.albedo_srgb8()),
-    )
-    .and_then(|_| {
-        encode_and_write(
-            &format!("{}_normal.png", maps.name),
-            png::encode_rgb8(sz, sz, &maps.normal_rgb8()),
-        )
-    })
-    .and_then(|_| {
-        encode_and_write(
-            &format!("{}_orm.png", maps.name),
-            png::encode_rgb8(sz, sz, &maps.orm_rgb8()),
-        )
-    })
-    .and_then(|_| {
-        encode_and_write(
-            &format!("{}_height.png", maps.name),
-            png::encode_gray16(sz, sz, &maps.height_u16()),
-        )
-    }) {
-        eprintln!("error: {}", e);
-        return 2;
-    }
-    let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
-
-    let mut render_ms = 0.0;
-    if do_render {
-        let tr = Instant::now();
-        let sphere = render::render_sphere_rgb8(&maps, 512);
-        let tiled = render::render_tiled_2x2_rgb8(&maps, 512);
-        let quad = render::render_quad_rgb8(&maps, &report, &sphere, &tiled);
-        if let Err(e) = encode_and_write("preview-sphere.png", png::encode_rgb8(512, 512, &sphere))
-            .and_then(|_| {
-                encode_and_write("preview-tiled-2x2.png", png::encode_rgb8(512, 512, &tiled))
-            })
-            .and_then(|_| encode_and_write("preview-quad.png", png::encode_rgb8(1024, 768, &quad)))
-        {
+    let pack = match export::build_export_pack(&maps, target, do_render) {
+        Ok(p) => p,
+        Err(e) => {
             eprintln!("error: {}", e);
             return 2;
         }
-        render_ms = tr.elapsed().as_secs_f64() * 1000.0;
+    };
+    for f in &pack.files {
+        if let Err(e) = path_guard::safe_write_file(&out, &f.name, &f.data) {
+            eprintln!("error: {}", e);
+            return 2;
+        }
     }
-
-    let spec_json = check::build_spec_json(&maps, &report, do_render);
-    if let Err(e) = path_guard::safe_write_file(
-        &out,
-        "material-spec.json",
-        spec_json.to_pretty_string().as_bytes(),
-    ) {
-        eprintln!("error: {}", e);
-        return 2;
-    }
+    let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+    let report = &pack.report;
+    let spec_json = &pack.spec_json;
 
     if as_json {
         print!("{}", spec_json.to_pretty_string());
     } else {
         println!(
-            "{}  {}px  seed={}  normal={}  gen={:.1}ms  enc={:.1}ms  render={:.1}ms  verdict={}",
+            "{}  {}px  seed={}  target={}  normal={}  gen={:.1}ms  pack={:.1}ms  verdict={}",
             maps.name,
             maps.size,
             maps.seed,
+            target.as_str(),
             maps.normal_convention.as_str(),
             gen_ms,
             enc_ms,
-            render_ms,
             if report.passed { "PASS" } else { "FAIL" }
         );
         for g in &report.gates {
@@ -394,6 +366,7 @@ fn cmd_check(args: &[String]) -> i32 {
             if as_json {
                 let mut m = BTreeMap::new();
                 m.insert("name".into(), Json::String(out.name));
+                m.insert("target".into(), Json::String(out.target));
                 m.insert("verdict".into(), Json::String(live.into()));
                 if let Some(sv) = out.saved_verdict {
                     m.insert("savedVerdict".into(), Json::String(sv));
@@ -403,8 +376,8 @@ fn cmd_check(args: &[String]) -> i32 {
                 print!("{}", Json::Object(m).to_pretty_string());
             } else {
                 println!(
-                    "{}  saved={}  live={}  matchesSavedSpec={}",
-                    out.name, saved_str, live, out.matches_saved_spec
+                    "{}  target={}  saved={}  live={}  matchesSavedSpec={}",
+                    out.name, out.target, saved_str, live, out.matches_saved_spec
                 );
                 for g in &out.report.gates {
                     println!(

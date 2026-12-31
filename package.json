@@ -1,0 +1,43 @@
+{
+  "name": "matforge",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Zero-dependency headless procedural PBR material engine powered by pure-Rust WebAssembly.",
+  "author": "tony-sha <tony-sha@users.noreply.github.com>",
+  "keywords": [
+    "pbr",
+    "procedural",
+    "materials",
+    "textures",
+    "wasm",
+    "mcp",
+    "gltf",
+    "ue5",
+    "unity",
+    "godot"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "matforge": "./bin/matforge.mjs"
+  },
+  "exports": {
+    "./wasm-runtime": "./js/wasm-runtime.mjs"
+  },
+  "files": [
+    "bin/",
+    "js/",
+    "dist/matforge.wasm",
+    "skills/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "test:node": "node --test tests/node/wasm-cli.test.mjs"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

@@ -513,3 +513,291 @@ fn all_12_presets_pass_all_4_pbr_gates() {
     assert_eq!(render::render_sphere_rgb8(&maps, 128).len(), 128 * 128 * 3);
     assert_eq!(render::render_tiled_2x2_rgb8(&maps, 128).len(), 128 * 128 * 3);
 }
+
+#[test]
+fn multi_engine_targets_export_validate_and_check() {
+    let bin = env!("CARGO_BIN_EXE_matforge");
+    let root = temp_dir("m2_targets");
+
+    // 1. Invalid --target exits 2 with INVALID_TARGET
+    let bad = Command::new(bin)
+        .args([
+            "build",
+            "--preset",
+            "wet_karst_cliff",
+            "--size",
+            "64",
+            "--target",
+            "blender99",
+            "--no-render",
+            "--out",
+            root.join("bad").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("INVALID_TARGET"),
+        "expected INVALID_TARGET in stderr, got: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    // 2. Build & verify all 4 targets via CLI + target-aware check --dir
+    let mut reference_albedo: Option<Vec<u8>> = None;
+    let mut reference_height: Option<Vec<u8>> = None;
+    let mut dx_normal: Option<Vec<u8>> = None;
+    let mut gl_normal: Option<Vec<u8>> = None;
+
+    for target in ["ue5", "unity", "godot", "gltf"] {
+        let out_dir = root.join(target);
+        let build = Command::new(bin)
+            .args([
+                "build",
+                "--preset",
+                "patinated_bronze",
+                "--size",
+                "128",
+                "--seed",
+                "512",
+                "--target",
+                target,
+                "--no-render",
+                "--json",
+                "--out",
+                out_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            build.status.code(),
+            Some(0),
+            "target '{}' build failed: {}",
+            target,
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let spec_text = fs::read_to_string(out_dir.join("material-spec.json")).unwrap();
+        let spec = json::parse(&spec_text).unwrap();
+        assert_eq!(spec.get("target").and_then(|v| v.as_str()), Some(target));
+        assert_eq!(spec.get("verdict").and_then(|v| v.as_str()), Some("PASS"));
+        let expected_nc = if target == "ue5" { "dx" } else { "gl" };
+        assert_eq!(
+            spec.get("normalConvention").and_then(|v| v.as_str()),
+            Some(expected_nc),
+            "wrong default normalConvention for {}",
+            target
+        );
+
+        let outputs = spec.get("outputs").unwrap();
+        let alb = fs::read(out_dir.join(outputs.get("albedo").unwrap().as_str().unwrap())).unwrap();
+        let nrm = fs::read(out_dir.join(outputs.get("normal").unwrap().as_str().unwrap())).unwrap();
+        let hgt = fs::read(out_dir.join(outputs.get("height").unwrap().as_str().unwrap())).unwrap();
+        if let Some(ref r) = reference_albedo {
+            assert_eq!(&alb, r, "albedo drifted on target {}", target);
+            assert_eq!(&hgt, reference_height.as_ref().unwrap(), "height drifted on target {}", target);
+        } else {
+            reference_albedo = Some(alb);
+            reference_height = Some(hgt);
+        }
+        if target == "ue5" {
+            dx_normal = Some(nrm);
+        } else if let Some(ref gn) = gl_normal {
+            assert_eq!(&nrm, gn, "GL normal differed on target {}", target);
+        } else {
+            gl_normal = Some(nrm);
+        }
+
+        // Target-specific artifact checks
+        match target {
+            "ue5" => {
+                // Backward-compatible M0/M1 fields
+                for key in [
+                    "$schema",
+                    "name",
+                    "target",
+                    "resolution",
+                    "seed",
+                    "tilingWorldSizeCm",
+                    "surfaceType",
+                    "normalConvention",
+                    "allowFlatRoughness",
+                    "outputs",
+                    "checks",
+                    "verdict",
+                ] {
+                    assert!(spec.get(key).is_some(), "ue5 spec missing field '{}'", key);
+                }
+                assert!(outputs.get("orm").is_some());
+            }
+            "unity" => {
+                let mm_rel = outputs.get("maskMap").unwrap().as_str().unwrap();
+                let mm_bytes = fs::read(out_dir.join(mm_rel)).unwrap();
+                let mm = png::decode(&mm_bytes).unwrap();
+                assert_eq!(mm.color_type, ColorType::Rgba8);
+                assert_eq!(mm.width, 128);
+                // B channel MUST be 255 detail mask everywhere; compare R/G/A against evaluated maps
+                let mut def = load_preset("patinated_bronze").unwrap();
+                def.size = 128;
+                def.seed = 512;
+                def.normal_convention = NormalConvention::Gl;
+                let maps = evaluate(&def);
+                for (i, px) in mm.data.chunks_exact(4).enumerate() {
+                    let exp_m = (maps.metallic[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let exp_ao = (maps.ao[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let exp_r = (maps.roughness[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    assert_eq!(px[0], exp_m);
+                    assert_eq!(px[1], exp_ao);
+                    assert_eq!(px[2], 255);
+                    assert_eq!(px[3], 255 - exp_r);
+                }
+            }
+            "godot" => {
+                let tres_rel = outputs.get("godotMaterial").unwrap().as_str().unwrap();
+                assert!(tres_rel.ends_with(".tres"));
+                let tres = fs::read_to_string(out_dir.join(tres_rel)).unwrap();
+                assert!(tres.contains("[gd_resource type=\"StandardMaterial3D\" load_steps=5 format=3]"));
+                assert!(tres.contains("./patinated_bronze_albedo.png"));
+                assert!(tres.contains("./patinated_bronze_normal.png"));
+                assert!(tres.contains("./patinated_bronze_orm.png"));
+                assert!(tres.contains("./patinated_bronze_height.png"));
+                assert!(tres.contains("normal_enabled = true"));
+                assert!(tres.contains("ao_enabled = true"));
+                assert!(tres.contains("ao_texture_channel = 0"));
+                assert!(tres.contains("roughness_texture_channel = 1"));
+                assert!(tres.contains("metallic_texture_channel = 2"));
+                assert!(tres.contains("uv1_scale = Vector3(1.2500, 1.2500, 1.0)"));
+            }
+            "gltf" => {
+                let mr_rel = outputs.get("metallicRoughness").unwrap().as_str().unwrap();
+                let mr = png::decode(&fs::read(out_dir.join(mr_rel)).unwrap()).unwrap();
+                assert_eq!(mr.color_type, ColorType::Rgb8);
+                let glb_rel = outputs.get("glb").unwrap().as_str().unwrap();
+                assert!(glb_rel.ends_with(".glb"));
+                let glb = fs::read(out_dir.join(glb_rel)).unwrap();
+                assert!(glb.len() > 1000);
+                assert_eq!(u32::from_le_bytes(glb[0..4].try_into().unwrap()), 0x46546C67);
+                assert_eq!(u32::from_le_bytes(glb[4..8].try_into().unwrap()), 2);
+                assert_eq!(u32::from_le_bytes(glb[8..12].try_into().unwrap()) as usize, glb.len());
+                let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+                assert_eq!(json_len % 4, 0);
+                assert_eq!(u32::from_le_bytes(glb[16..20].try_into().unwrap()), 0x4E4F534A);
+                let json_str = std::str::from_utf8(&glb[20..20 + json_len]).unwrap().trim_end();
+                let gltf = json::parse(json_str).unwrap();
+                let bin_hdr = 20 + json_len;
+                let bin_len = u32::from_le_bytes(glb[bin_hdr..bin_hdr + 4].try_into().unwrap()) as usize;
+                assert_eq!(bin_len % 4, 0);
+                assert_eq!(u32::from_le_bytes(glb[bin_hdr + 4..bin_hdr + 8].try_into().unwrap()), 0x004E4942);
+                assert_eq!(bin_hdr + 8 + bin_len, glb.len());
+                let bin = &glb[bin_hdr + 8..];
+
+                // Check attributes incl. TANGENT and embedded PNG images
+                let meshes = match gltf.get("meshes").unwrap() {
+                    json::Json::Array(a) => a,
+                    _ => panic!("meshes not array"),
+                };
+                let prims = match meshes[0].get("primitives").unwrap() {
+                    json::Json::Array(a) => a,
+                    _ => panic!("primitives not array"),
+                };
+                let attrs = prims[0].get("attributes").unwrap();
+                for attr in ["POSITION", "NORMAL", "TANGENT", "TEXCOORD_0"] {
+                    assert!(attrs.get(attr).is_some(), "missing GLB attribute {}", attr);
+                }
+                let bvs = match gltf.get("bufferViews").unwrap() {
+                    json::Json::Array(a) => a,
+                    _ => panic!("bufferViews not array"),
+                };
+                // Verify TANGENT w == +1.0 for every vertex
+                let tan_off = bvs[2].get("byteOffset").unwrap().as_u64().unwrap() as usize;
+                let tan_len = bvs[2].get("byteLength").unwrap().as_u64().unwrap() as usize;
+                for v in bin[tan_off..tan_off + tan_len].chunks_exact(16) {
+                    let w = f32::from_le_bytes(v[12..16].try_into().unwrap());
+                    assert!((w - 1.0).abs() < 1e-6, "tangent w must be +1.0, got {}", w);
+                }
+                // Verify all 3 embedded PNG bufferViews decode cleanly
+                for bv_idx in [5usize, 6, 7] {
+                    let off = bvs[bv_idx].get("byteOffset").unwrap().as_u64().unwrap() as usize;
+                    let len = bvs[bv_idx].get("byteLength").unwrap().as_u64().unwrap() as usize;
+                    let img = png::decode(&bin[off..off + len]).unwrap();
+                    assert_eq!(img.width, 128);
+                    assert_eq!(img.height, 128);
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        // check --dir must PASS for every target
+        let chk = Command::new(bin)
+            .args(["check", "--dir", out_dir.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            chk.status.code(),
+            Some(0),
+            "check --dir failed for target '{}': {}",
+            target,
+            String::from_utf8_lossy(&chk.stdout)
+        );
+        let chk_json = json::parse(&String::from_utf8_lossy(&chk.stdout)).unwrap();
+        assert_eq!(chk_json.get("verdict").and_then(|v| v.as_str()), Some("PASS"));
+        assert_eq!(chk_json.get("target").and_then(|v| v.as_str()), Some(target));
+        assert_eq!(chk_json.get("matchesSavedSpec").and_then(|v| v.as_bool()), Some(true));
+    }
+
+    assert_ne!(dx_normal, gl_normal, "UE5 dx normal must differ from unity/godot/gltf gl normal");
+
+    // 3. Explicit --normal dx overrides unity default gl
+    let unity_dx = root.join("unity_dx");
+    let u_override = Command::new(bin)
+        .args([
+            "build",
+            "--preset",
+            "patinated_bronze",
+            "--size",
+            "128",
+            "--seed",
+            "512",
+            "--target",
+            "unity",
+            "--normal",
+            "dx",
+            "--no-render",
+            "--out",
+            unity_dx.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(u_override.status.code(), Some(0));
+    let u_nrm = fs::read(unity_dx.join("patinated_bronze_normal.png")).unwrap();
+    assert_eq!(Some(u_nrm), dx_normal);
+
+    // 4. MCP matforge_build supports target & rejects invalid target
+    let mcp_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"matforge_build","arguments":{"preset":"wet_karst_cliff","out":"mcp_gltf","size":64,"target":"gltf","render":false}}}"#;
+    let mcp_resp = mcp::handle_message(mcp_req, &root).unwrap();
+    assert_eq!(mcp_resp.get("result").unwrap().get("isError").unwrap().as_bool(), Some(false));
+    let mcp_spec_txt = mcp_resp.get("result").unwrap().get("content").unwrap();
+    if let json::Json::Array(arr) = mcp_spec_txt {
+        let s = arr[0].get("text").unwrap().as_str().unwrap();
+        let sj = json::parse(s).unwrap();
+        assert_eq!(sj.get("target").and_then(|v| v.as_str()), Some("gltf"));
+        assert!(root.join("mcp_gltf/wet_karst_cliff.glb").exists());
+    }
+    let mcp_bad = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"matforge_build","arguments":{"preset":"wet_karst_cliff","out":"mcp_bad","size":64,"target":"nope","render":false}}}"#;
+    let mcp_bad_resp = mcp::handle_message(mcp_bad, &root).unwrap();
+    assert_eq!(mcp_bad_resp.get("result").unwrap().get("isError").unwrap().as_bool(), Some(true));
+
+    // 5. Target-aware check detects corrupted Unity MaskMap smoothness seam
+    let mut bad_mm = png::decode(&fs::read(root.join("unity/patinated_bronze_maskmap.png")).unwrap()).unwrap();
+    for y in 0..128usize {
+        bad_mm.data[(y * 128) * 4 + 3] = 0;
+        bad_mm.data[(y * 128 + 127) * 4 + 3] = 255;
+    }
+    fs::write(
+        root.join("unity/patinated_bronze_maskmap.png"),
+        png::encode_rgba8(128, 128, &bad_mm.data).unwrap(),
+    )
+    .unwrap();
+    let bad_chk = check_dir(&root.join("unity")).unwrap();
+    assert!(!bad_chk.1.passed, "corrupted Unity MaskMap seam MUST fail check_dir");
+
+    let _ = fs::remove_dir_all(&root);
+}

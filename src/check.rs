@@ -1,11 +1,14 @@
 //! Quantitative PBR & seamlessness gates plus `material-spec.json` v1 serialization.
 
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 use crate::json::{self, Json};
 use crate::material::{MaterialMaps, NormalConvention, SurfaceType};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::path_guard;
 use crate::png::{self, ColorType};
 
@@ -34,6 +37,7 @@ pub struct CheckReport {
 #[derive(Debug, Clone)]
 pub struct DirCheckOutcome {
     pub name: String,
+    pub target: String,
     pub saved_verdict: Option<String>,
     pub matches_saved_spec: bool,
     pub report: CheckReport,
@@ -376,9 +380,20 @@ pub fn build_spec_json(
     report: &CheckReport,
     has_renders: bool,
 ) -> Json {
+    build_spec_json_for_target(maps, report, has_renders, "ue5")
+}
+
+/// Target-aware `material-spec.json` builder (`ue5` keeps every M0 field + additive `"target": "ue5"`).
+pub fn build_spec_json_for_target(
+    maps: &MaterialMaps,
+    report: &CheckReport,
+    has_renders: bool,
+    target: &str,
+) -> Json {
     let mut root = BTreeMap::new();
     root.insert("$schema".into(), Json::String(SCHEMA_URI.into()));
     root.insert("name".into(), Json::String(maps.name.clone()));
+    root.insert("target".into(), Json::String(target.into()));
     root.insert("resolution".into(), Json::UInt(maps.size as u64));
     root.insert("seed".into(), Json::UInt(maps.seed));
     root.insert("tilingWorldSizeCm".into(), Json::Number(maps.tiling_cm as f64));
@@ -398,7 +413,31 @@ pub fn build_spec_json(
     let mut outputs = BTreeMap::new();
     outputs.insert("albedo".into(), Json::String(format!("{}_albedo.png", maps.name)));
     outputs.insert("normal".into(), Json::String(format!("{}_normal.png", maps.name)));
-    outputs.insert("orm".into(), Json::String(format!("{}_orm.png", maps.name)));
+    match target {
+        "unity" => {
+            outputs.insert(
+                "maskMap".into(),
+                Json::String(format!("{}_maskmap.png", maps.name)),
+            );
+        }
+        "godot" => {
+            outputs.insert("orm".into(), Json::String(format!("{}_orm.png", maps.name)));
+            outputs.insert(
+                "godotMaterial".into(),
+                Json::String(format!("{}.tres", maps.name)),
+            );
+        }
+        "gltf" => {
+            outputs.insert(
+                "metallicRoughness".into(),
+                Json::String(format!("{}_metallic_roughness.png", maps.name)),
+            );
+            outputs.insert("glb".into(), Json::String(format!("{}.glb", maps.name)));
+        }
+        _ => {
+            outputs.insert("orm".into(), Json::String(format!("{}_orm.png", maps.name)));
+        }
+    }
     outputs.insert("height".into(), Json::String(format!("{}_height.png", maps.name)));
     if has_renders {
         outputs.insert("previewSphere".into(), Json::String("preview-sphere.png".into()));
@@ -414,27 +453,25 @@ pub fn build_spec_json(
     Json::Object(root)
 }
 
-/// Reads an existing built material directory, strictly rejects symlinks/escapes on
-/// `material-spec.json` and EVERY referenced map/preview file, verifies dimensions match `spec`,
-/// and evaluates all 4 PBR gates live on disk.
-pub fn check_dir(dir: &Path) -> Result<(String, CheckReport), String> {
-    let out = check_dir_contained(dir, None)?;
-    Ok((out.name, out.report))
+#[derive(Clone, Copy)]
+enum PackedKind {
+    Orm,
+    MaskMap,
+    MetallicRoughness,
 }
 
-pub fn check_dir_contained(dir: &Path, root: Option<&Path>) -> Result<DirCheckOutcome, String> {
-    // Strictly validate dir and material-spec.json against symlinks & root escape
-    let spec_path = path_guard::validate_read_file_in_dir(dir, "material-spec.json", root)
-        .map_err(|e| e.to_string())?;
-    let spec_text = fs::read_to_string(&spec_path)
-        .map_err(|e| format!("cannot read '{}': {}", spec_path.display(), e))?;
-    let spec = json::parse(&spec_text).map_err(|e| format!("invalid material-spec.json: {}", e))?;
-
+fn parse_spec_metadata(spec_text: &str) -> Result<(String, String, Option<String>, bool, u64, Json), String> {
+    let spec = json::parse(spec_text).map_err(|e| format!("invalid material-spec.json: {}", e))?;
     let name = spec
         .get("name")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "material-spec.json missing 'name'".to_string())?
         .to_string();
+    let target = spec
+        .get("target")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "ue5".to_string());
     let saved_verdict = spec
         .get("verdict")
         .and_then(|v| v.as_str())
@@ -443,19 +480,206 @@ pub fn check_dir_contained(dir: &Path, root: Option<&Path>) -> Result<DirCheckOu
         .get("allowFlatRoughness")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-
-    // Require resolution/size consistency check
     let spec_res = spec
         .get("resolution")
         .or_else(|| spec.get("size"))
         .and_then(|v| v.as_u64())
         .ok_or_else(|| "material-spec.json missing valid integer 'resolution'".to_string())?;
-    if !crate::dsl::is_valid_size(spec_res as usize) {
+    if spec_res > crate::dsl::MAX_RESOLUTION as u64 || !crate::dsl::is_valid_size(spec_res as usize) {
         return Err(format!(
             "material-spec.json invalid resolution {} (expected power-of-2 in 64..=4096)",
             spec_res
         ));
     }
+    Ok((name, target, saved_verdict, allow_flat, spec_res, spec))
+}
+
+fn select_packed_entry(
+    target: &str,
+    name: &str,
+    outputs: &BTreeMap<String, Json>,
+) -> (PackedKind, String) {
+    if let Some(rel) = outputs.get("maskMap").and_then(|v| v.as_str()) {
+        return (PackedKind::MaskMap, rel.to_string());
+    }
+    if let Some(rel) = outputs.get("metallicRoughness").and_then(|v| v.as_str()) {
+        return (PackedKind::MetallicRoughness, rel.to_string());
+    }
+    if let Some(rel) = outputs.get("orm").and_then(|v| v.as_str()) {
+        return (PackedKind::Orm, rel.to_string());
+    }
+    match target {
+        "unity" => (PackedKind::MaskMap, format!("{}_maskmap.png", name)),
+        "gltf" => (
+            PackedKind::MetallicRoughness,
+            format!("{}_metallic_roughness.png", name),
+        ),
+        _ => (PackedKind::Orm, format!("{}_orm.png", name)),
+    }
+}
+
+fn evaluate_decoded_pack(
+    name: String,
+    target: String,
+    saved_verdict: Option<String>,
+    allow_flat: bool,
+    spec_res: u64,
+    packed_kind: PackedKind,
+    albedo_img: png::DecodedPng,
+    normal_img: png::DecodedPng,
+    packed_img: png::DecodedPng,
+    height_img: png::DecodedPng,
+) -> Result<DirCheckOutcome, String> {
+    if albedo_img.color_type != ColorType::Rgb8
+        || normal_img.color_type != ColorType::Rgb8
+        || height_img.color_type != ColorType::Gray16
+    {
+        return Err("unexpected PNG color type in built material pack".into());
+    }
+    let expected_packed_type = match packed_kind {
+        PackedKind::MaskMap => ColorType::Rgba8,
+        PackedKind::Orm | PackedKind::MetallicRoughness => ColorType::Rgb8,
+    };
+    if packed_img.color_type != expected_packed_type {
+        return Err("unexpected packed map PNG color type in built material pack".into());
+    }
+
+    let w = albedo_img.width;
+    let h = albedo_img.height;
+    if w != h
+        || normal_img.width != w
+        || normal_img.height != h
+        || packed_img.width != w
+        || packed_img.height != h
+        || height_img.width != w
+        || height_img.height != h
+    {
+        return Err("mismatched map dimensions in built material pack".into());
+    }
+    if w as u64 != spec_res {
+        return Err(format!(
+            "spec resolution mismatch: material-spec.json declares {}px but PNG maps are {}px",
+            spec_res, w
+        ));
+    }
+
+    let n = (w * h) as usize;
+    let orm_data: Vec<u8> = match packed_kind {
+        PackedKind::MaskMap => {
+            // Unity RGBA8 MaskMap: R=metallic, G=ao, B=255, A=255-roughness
+            let mut orm = Vec::with_capacity(n * 3);
+            for px in packed_img.data.chunks_exact(4) {
+                orm.push(px[1]); // AO
+                orm.push(255u8.saturating_sub(px[3])); // Roughness
+                orm.push(px[0]); // Metallic
+            }
+            orm
+        }
+        PackedKind::Orm | PackedKind::MetallicRoughness => packed_img.data,
+    };
+
+    let mut height_u16 = Vec::with_capacity(n);
+    for pair in height_img.data.chunks_exact(2) {
+        height_u16.push(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+
+    let _ = (NormalConvention::Dx, SurfaceType::Stone);
+
+    let report = run_gates_raw(
+        w as usize,
+        &albedo_img.data,
+        &normal_img.data,
+        &orm_data,
+        &height_u16,
+        allow_flat,
+    );
+    let live_verdict = if report.passed { "PASS" } else { "FAIL" };
+    let matches_saved_spec = saved_verdict
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case(live_verdict))
+        .unwrap_or(false);
+    Ok(DirCheckOutcome {
+        name,
+        target,
+        saved_verdict,
+        matches_saved_spec,
+        report,
+    })
+}
+
+/// Validates an in-memory material pack (works on both native and `wasm32`).
+pub fn check_pack_bytes(
+    spec_bytes: &[u8],
+    files: &[(&str, &[u8])],
+) -> Result<DirCheckOutcome, String> {
+    let spec_text = std::str::from_utf8(spec_bytes)
+        .map_err(|_| "material-spec.json is not valid UTF-8".to_string())?;
+    let (name, target, saved_verdict, allow_flat, spec_res, spec) = parse_spec_metadata(spec_text)?;
+    let outputs = spec
+        .get("outputs")
+        .and_then(|v| v.as_obj())
+        .ok_or_else(|| "material-spec.json missing 'outputs'".to_string())?;
+
+    let lookup = |rel: &str| -> Result<&[u8], String> {
+        files
+            .iter()
+            .find(|(k, _)| *k == rel)
+            .map(|(_, v)| *v)
+            .ok_or_else(|| format!("missing file '{}' in pack", rel))
+    };
+
+    let albedo_rel = outputs
+        .get("albedo")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("{}_albedo.png", name));
+    let normal_rel = outputs
+        .get("normal")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("{}_normal.png", name));
+    let (packed_kind, packed_rel) = select_packed_entry(&target, &name, outputs);
+    let height_rel = outputs
+        .get("height")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("{}_height.png", name));
+
+    let dec = |rel: &str| -> Result<png::DecodedPng, String> {
+        let bytes = lookup(rel)?;
+        png::decode(bytes).map_err(|e| format!("cannot decode '{}': {}", rel, e))
+    };
+
+    evaluate_decoded_pack(
+        name,
+        target,
+        saved_verdict,
+        allow_flat,
+        spec_res,
+        packed_kind,
+        dec(&albedo_rel)?,
+        dec(&normal_rel)?,
+        dec(&packed_rel)?,
+        dec(&height_rel)?,
+    )
+}
+
+/// Reads an existing built material directory, strictly rejects symlinks/escapes on
+/// `material-spec.json` and EVERY referenced map/preview file, verifies dimensions match `spec`,
+/// and evaluates all 4 PBR gates live on disk across all 4 targets.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_dir(dir: &Path) -> Result<(String, CheckReport), String> {
+    let out = check_dir_contained(dir, None)?;
+    Ok((out.name, out.report))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_dir_contained(dir: &Path, root: Option<&Path>) -> Result<DirCheckOutcome, String> {
+    let spec_path = path_guard::validate_read_file_in_dir(dir, "material-spec.json", root)
+        .map_err(|e| e.to_string())?;
+    let spec_text = fs::read_to_string(&spec_path)
+        .map_err(|e| format!("cannot read '{}': {}", spec_path.display(), e))?;
+    let (name, target, saved_verdict, allow_flat, spec_res, spec) = parse_spec_metadata(&spec_text)?;
 
     let outputs = spec
         .get("outputs")
@@ -473,11 +697,19 @@ pub fn check_dir_contained(dir: &Path, root: Option<&Path>) -> Result<DirCheckOu
 
     let albedo_p = resolve_checked("albedo", format!("{}_albedo.png", name))?;
     let normal_p = resolve_checked("normal", format!("{}_normal.png", name))?;
-    let orm_p = resolve_checked("orm", format!("{}_orm.png", name))?;
+    let (packed_kind, packed_rel) = select_packed_entry(&target, &name, outputs);
+    let packed_p =
+        path_guard::validate_read_file_in_dir(dir, &packed_rel, root).map_err(|e| e.to_string())?;
     let height_p = resolve_checked("height", format!("{}_height.png", name))?;
 
-    // Validate any optional preview files listed in outputs too (prevents symlink smuggle!)
-    for opt_key in ["previewSphere", "previewTiled2x2", "previewQuad"] {
+    // Validate any optional preview or auxiliary asset files listed in outputs too (prevents symlink smuggle!)
+    for opt_key in [
+        "previewSphere",
+        "previewTiled2x2",
+        "previewQuad",
+        "godotMaterial",
+        "glb",
+    ] {
         if let Some(rel) = outputs.get(opt_key).and_then(|v| v.as_str()) {
             let _ = path_guard::validate_read_file_in_dir(dir, rel, root)
                 .map_err(|e| e.to_string())?;
@@ -489,61 +721,16 @@ pub fn check_dir_contained(dir: &Path, root: Option<&Path>) -> Result<DirCheckOu
         png::decode(&bytes).map_err(|e| format!("cannot decode '{}': {}", p.display(), e))
     };
 
-    let albedo_img = dec(&albedo_p)?;
-    let normal_img = dec(&normal_p)?;
-    let orm_img = dec(&orm_p)?;
-    let height_img = dec(&height_p)?;
-
-    if albedo_img.color_type != ColorType::Rgb8
-        || normal_img.color_type != ColorType::Rgb8
-        || orm_img.color_type != ColorType::Rgb8
-        || height_img.color_type != ColorType::Gray16
-    {
-        return Err("unexpected PNG color type in built material directory".into());
-    }
-    let w = albedo_img.width;
-    let h = albedo_img.height;
-    if w != h
-        || normal_img.width != w
-        || normal_img.height != h
-        || orm_img.width != w
-        || orm_img.height != h
-        || height_img.width != w
-        || height_img.height != h
-    {
-        return Err("mismatched map dimensions in built material directory".into());
-    }
-    if w as u64 != spec_res {
-        return Err(format!(
-            "spec resolution mismatch: material-spec.json declares {}px but PNG maps are {}px",
-            spec_res, w
-        ));
-    }
-
-    let mut height_u16 = Vec::with_capacity((w * h) as usize);
-    for pair in height_img.data.chunks_exact(2) {
-        height_u16.push(u16::from_be_bytes([pair[0], pair[1]]));
-    }
-
-    let _ = (NormalConvention::Dx, SurfaceType::Stone);
-
-    let report = run_gates_raw(
-        w as usize,
-        &albedo_img.data,
-        &normal_img.data,
-        &orm_img.data,
-        &height_u16,
-        allow_flat,
-    );
-    let live_verdict = if report.passed { "PASS" } else { "FAIL" };
-    let matches_saved_spec = saved_verdict
-        .as_deref()
-        .map(|s| s.eq_ignore_ascii_case(live_verdict))
-        .unwrap_or(false);
-    Ok(DirCheckOutcome {
+    evaluate_decoded_pack(
         name,
+        target,
         saved_verdict,
-        matches_saved_spec,
-        report,
-    })
+        allow_flat,
+        spec_res,
+        packed_kind,
+        dec(&albedo_p)?,
+        dec(&normal_p)?,
+        dec(&packed_p)?,
+        dec(&height_p)?,
+    )
 }

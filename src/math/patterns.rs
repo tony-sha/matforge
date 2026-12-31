@@ -446,6 +446,50 @@ pub fn compute_normals(
     let mask = size - 1;
     let pow2 = size.is_power_of_two();
 
+    let run_chunk = |y_start: usize, chunk: &mut [[f32; 3]]| {
+        let rows = chunk.len() / size;
+        let max_xy = (1.0f32 / 0.62_f32.powi(2) - 1.0).sqrt();
+        for ry in 0..rows {
+            let y = y_start + ry;
+            let ym = if pow2 { y.wrapping_sub(1) & mask } else if y == 0 { size - 1 } else { y - 1 };
+            let yp = if pow2 { (y + 1) & mask } else if y + 1 == size { 0 } else { y + 1 };
+            let row_m = ym * size;
+            let row_0 = y * size;
+            let row_p = yp * size;
+            for x in 0..size {
+                let xm = if pow2 { x.wrapping_sub(1) & mask } else if x == 0 { size - 1 } else { x - 1 };
+                let xp = if pow2 { (x + 1) & mask } else if x + 1 == size { 0 } else { x + 1 };
+
+                let h00 = height[row_m + xm];
+                let h10 = height[row_m + x];
+                let h20 = height[row_m + xp];
+                let h01 = height[row_0 + xm];
+                let h21 = height[row_0 + xp];
+                let h02 = height[row_p + xm];
+                let h12 = height[row_p + x];
+                let h22 = height[row_p + xp];
+
+                let gx = (3.0 * (h20 - h00) + 10.0 * (h21 - h01) + 3.0 * (h22 - h02)) * 0.0625;
+                let gy = (3.0 * (h02 - h00) + 10.0 * (h12 - h10) + 3.0 * (h22 - h20)) * 0.0625;
+
+                let mut nx = -gx * s;
+                let mut ny = -gy * s * y_sign;
+                let nz = 1.0f32;
+
+                let xy_len = (nx * nx + ny * ny).sqrt();
+                if xy_len > max_xy {
+                    let scale = max_xy / xy_len;
+                    nx *= scale;
+                    ny *= scale;
+                }
+
+                let inv_len = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
+                chunk[ry * size + x] = [nx * inv_len, ny * inv_len, nz * inv_len];
+            }
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
     std::thread::scope(|scope| {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -455,50 +499,12 @@ pub fn compute_normals(
         let chunks: Vec<&mut [[f32; 3]]> = normals.chunks_mut(chunk_rows * size).collect();
         for (ti, chunk) in chunks.into_iter().enumerate() {
             let y_start = ti * chunk_rows;
-            scope.spawn(move || {
-                let rows = chunk.len() / size;
-                let max_xy = (1.0f32 / 0.62_f32.powi(2) - 1.0).sqrt();
-                for ry in 0..rows {
-                    let y = y_start + ry;
-                    let ym = if pow2 { y.wrapping_sub(1) & mask } else if y == 0 { size - 1 } else { y - 1 };
-                    let yp = if pow2 { (y + 1) & mask } else if y + 1 == size { 0 } else { y + 1 };
-                    let row_m = ym * size;
-                    let row_0 = y * size;
-                    let row_p = yp * size;
-                    for x in 0..size {
-                        let xm = if pow2 { x.wrapping_sub(1) & mask } else if x == 0 { size - 1 } else { x - 1 };
-                        let xp = if pow2 { (x + 1) & mask } else if x + 1 == size { 0 } else { x + 1 };
-
-                        let h00 = height[row_m + xm];
-                        let h10 = height[row_m + x];
-                        let h20 = height[row_m + xp];
-                        let h01 = height[row_0 + xm];
-                        let h21 = height[row_0 + xp];
-                        let h02 = height[row_p + xm];
-                        let h12 = height[row_p + x];
-                        let h22 = height[row_p + xp];
-
-                        let gx = (3.0 * (h20 - h00) + 10.0 * (h21 - h01) + 3.0 * (h22 - h02)) * 0.0625;
-                        let gy = (3.0 * (h02 - h00) + 10.0 * (h12 - h10) + 3.0 * (h22 - h20)) * 0.0625;
-
-                        let mut nx = -gx * s;
-                        let mut ny = -gy * s * y_sign;
-                        let nz = 1.0f32;
-
-                        let xy_len = (nx * nx + ny * ny).sqrt();
-                        if xy_len > max_xy {
-                            let scale = max_xy / xy_len;
-                            nx *= scale;
-                            ny *= scale;
-                        }
-
-                        let inv_len = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
-                        chunk[ry * size + x] = [nx * inv_len, ny * inv_len, nz * inv_len];
-                    }
-                }
-            });
+            scope.spawn(move || run_chunk(y_start, chunk));
         }
     });
+
+    #[cfg(target_arch = "wasm32")]
+    run_chunk(0, &mut normals);
 
     normals
 }
@@ -510,6 +516,27 @@ pub fn compute_cavity_fast(height: &[f32], size: usize) -> Vec<f32> {
     let mask = size - 1;
     let pow2 = size.is_power_of_two();
 
+    let run_chunk = |y_start: usize, chunk: &mut [f32]| {
+        let rows = chunk.len() / size;
+        for ry in 0..rows {
+            let y = y_start + ry;
+            let ym = if pow2 { y.wrapping_sub(r) & mask } else { (y + size - (r % size)) % size };
+            let yp = if pow2 { (y + r) & mask } else { (y + r) % size };
+            for x in 0..size {
+                let xm = if pow2 { x.wrapping_sub(r) & mask } else { (x + size - (r % size)) % size };
+                let xp = if pow2 { (x + r) & mask } else { (x + r) % size };
+                let h0 = height[y * size + x];
+                let avg = (height[y * size + xm]
+                    + height[y * size + xp]
+                    + height[ym * size + x]
+                    + height[yp * size + x])
+                    * 0.25;
+                chunk[ry * size + x] = ((avg - h0) * 7.5).clamp(0.0, 1.0);
+            }
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
     std::thread::scope(|scope| {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -519,27 +546,12 @@ pub fn compute_cavity_fast(height: &[f32], size: usize) -> Vec<f32> {
         let chunks: Vec<&mut [f32]> = cavity.chunks_mut(chunk_rows * size).collect();
         for (ti, chunk) in chunks.into_iter().enumerate() {
             let y_start = ti * chunk_rows;
-            scope.spawn(move || {
-                let rows = chunk.len() / size;
-                for ry in 0..rows {
-                    let y = y_start + ry;
-                    let ym = if pow2 { y.wrapping_sub(r) & mask } else { (y + size - (r % size)) % size };
-                    let yp = if pow2 { (y + r) & mask } else { (y + r) % size };
-                    for x in 0..size {
-                        let xm = if pow2 { x.wrapping_sub(r) & mask } else { (x + size - (r % size)) % size };
-                        let xp = if pow2 { (x + r) & mask } else { (x + r) % size };
-                        let h0 = height[y * size + x];
-                        let avg = (height[y * size + xm]
-                            + height[y * size + xp]
-                            + height[ym * size + x]
-                            + height[yp * size + x])
-                            * 0.25;
-                        chunk[ry * size + x] = ((avg - h0) * 7.5).clamp(0.0, 1.0);
-                    }
-                }
-            });
+            scope.spawn(move || run_chunk(y_start, chunk));
         }
     });
+
+    #[cfg(target_arch = "wasm32")]
+    run_chunk(0, &mut cavity);
     cavity
 }
 
@@ -553,6 +565,67 @@ pub fn compute_ao_cavity(height: &[f32], size: usize, ao_strength: f32) -> (Vec<
     let mask = size - 1;
     let pow2 = size.is_power_of_two();
 
+    let run_chunk = |y_start: usize, ao_c: &mut [f32], cav_c: &mut [f32]| {
+        let rows = ao_c.len() / size;
+        let wrap = |a: isize| -> usize {
+            if pow2 {
+                (a as usize) & mask
+            } else {
+                a.rem_euclid(size as isize) as usize
+            }
+        };
+        for ry in 0..rows {
+            let y = (y_start + ry) as isize;
+            let ym1 = wrap(y - r1 as isize) * size;
+            let yp1 = wrap(y + r1 as isize) * size;
+            let ym2 = wrap(y - r2 as isize) * size;
+            let yp2 = wrap(y + r2 as isize) * size;
+            let y0 = y as usize * size;
+
+            for x in 0..size {
+                let xi = x as isize;
+                let h0 = height[y0 + x];
+
+                let xm1 = wrap(xi - r1 as isize);
+                let xp1 = wrap(xi + r1 as isize);
+                let xm2 = wrap(xi - r2 as isize);
+                let xp2 = wrap(xi + r2 as isize);
+
+                // Inner ring (8 taps)
+                let s0 = height[y0 + xm1];
+                let s1 = height[y0 + xp1];
+                let s2 = height[ym1 + x];
+                let s3 = height[yp1 + x];
+                let s4 = height[ym1 + xm1];
+                let s5 = height[ym1 + xp1];
+                let s6 = height[yp1 + xm1];
+                let s7 = height[yp1 + xp1];
+
+                let occ1 = (s0 - h0).max(0.0).min(0.24)
+                    + (s1 - h0).max(0.0).min(0.24)
+                    + (s2 - h0).max(0.0).min(0.24)
+                    + (s3 - h0).max(0.0).min(0.24)
+                    + (s4 - h0).max(0.0).min(0.24)
+                    + (s5 - h0).max(0.0).min(0.24)
+                    + (s6 - h0).max(0.0).min(0.24)
+                    + (s7 - h0).max(0.0).min(0.24);
+
+                // Outer ring (4 cardinal taps for soft broad grounding occlusion)
+                let occ2 = (height[y0 + xm2] - h0).max(0.0).min(0.28)
+                    + (height[y0 + xp2] - h0).max(0.0).min(0.28)
+                    + (height[ym2 + x] - h0).max(0.0).min(0.28)
+                    + (height[yp2 + x] - h0).max(0.0).min(0.28);
+
+                let occ_norm = ((occ1 * 0.40 + occ2 * 0.36) * ao_strength).clamp(0.0, 0.84);
+                ao_c[ry * size + x] = (1.0 - occ_norm).clamp(0.16, 1.0);
+
+                let avg = (s0 + s1 + s2 + s3) * 0.25;
+                cav_c[ry * size + x] = ((avg - h0) * 7.5).clamp(0.0, 1.0);
+            }
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
     std::thread::scope(|scope| {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -564,67 +637,12 @@ pub fn compute_ao_cavity(height: &[f32], size: usize, ao_strength: f32) -> (Vec<
 
         for (ti, (ao_c, cav_c)) in ao_chunks.into_iter().zip(cav_chunks.into_iter()).enumerate() {
             let y_start = ti * chunk_rows;
-            scope.spawn(move || {
-                let rows = ao_c.len() / size;
-                let wrap = |a: isize| -> usize {
-                    if pow2 {
-                        (a as usize) & mask
-                    } else {
-                        a.rem_euclid(size as isize) as usize
-                    }
-                };
-                for ry in 0..rows {
-                    let y = (y_start + ry) as isize;
-                    let ym1 = wrap(y - r1 as isize) * size;
-                    let yp1 = wrap(y + r1 as isize) * size;
-                    let ym2 = wrap(y - r2 as isize) * size;
-                    let yp2 = wrap(y + r2 as isize) * size;
-                    let y0 = y as usize * size;
-
-                    for x in 0..size {
-                        let xi = x as isize;
-                        let h0 = height[y0 + x];
-
-                        let xm1 = wrap(xi - r1 as isize);
-                        let xp1 = wrap(xi + r1 as isize);
-                        let xm2 = wrap(xi - r2 as isize);
-                        let xp2 = wrap(xi + r2 as isize);
-
-                        // Inner ring (8 taps)
-                        let s0 = height[y0 + xm1];
-                        let s1 = height[y0 + xp1];
-                        let s2 = height[ym1 + x];
-                        let s3 = height[yp1 + x];
-                        let s4 = height[ym1 + xm1];
-                        let s5 = height[ym1 + xp1];
-                        let s6 = height[yp1 + xm1];
-                        let s7 = height[yp1 + xp1];
-
-                        let occ1 = (s0 - h0).max(0.0).min(0.24)
-                            + (s1 - h0).max(0.0).min(0.24)
-                            + (s2 - h0).max(0.0).min(0.24)
-                            + (s3 - h0).max(0.0).min(0.24)
-                            + (s4 - h0).max(0.0).min(0.24)
-                            + (s5 - h0).max(0.0).min(0.24)
-                            + (s6 - h0).max(0.0).min(0.24)
-                            + (s7 - h0).max(0.0).min(0.24);
-
-                        // Outer ring (4 cardinal taps for soft broad grounding occlusion)
-                        let occ2 = (height[y0 + xm2] - h0).max(0.0).min(0.28)
-                            + (height[y0 + xp2] - h0).max(0.0).min(0.28)
-                            + (height[ym2 + x] - h0).max(0.0).min(0.28)
-                            + (height[yp2 + x] - h0).max(0.0).min(0.28);
-
-                        let occ_norm = ((occ1 * 0.40 + occ2 * 0.36) * ao_strength).clamp(0.0, 0.84);
-                        ao_c[ry * size + x] = (1.0 - occ_norm).clamp(0.16, 1.0);
-
-                        let avg = (s0 + s1 + s2 + s3) * 0.25;
-                        cav_c[ry * size + x] = ((avg - h0) * 7.5).clamp(0.0, 1.0);
-                    }
-                }
-            });
+            scope.spawn(move || run_chunk(y_start, ao_c, cav_c));
         }
     });
+
+    #[cfg(target_arch = "wasm32")]
+    run_chunk(0, &mut ao, &mut cavity);
 
     (ao, cavity)
 }

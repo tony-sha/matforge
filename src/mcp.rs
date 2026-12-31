@@ -8,12 +8,11 @@ use std::path::Path;
 use crate::check;
 use crate::dsl::{self, SPEC_TEXT};
 use crate::eval;
+use crate::export::{self, TargetEngine};
 use crate::json::{self, Json, MAX_JSON_BYTES};
 use crate::material::NormalConvention;
 use crate::path_guard;
-use crate::png;
 use crate::presets::PRESETS;
-use crate::render;
 use crate::VERSION;
 
 /// Reads a single `\n`-delimited line as raw bytes with a hard `MAX_JSON_BYTES` cap
@@ -258,6 +257,7 @@ fn tools_list() -> Json {
     build_props.insert("out".into(), prop_str("Output directory relative to --root"));
     build_props.insert("size".into(), prop_int("Power-of-2 resolution: 64..4096"));
     build_props.insert("seed".into(), prop_int("Lossless deterministic u64 seed"));
+    build_props.insert("target".into(), prop_str("Target engine: ue5 (default), unity, godot, or gltf"));
     build_props.insert("normal".into(), prop_str("Normal map convention: dx or gl"));
     build_props.insert("render".into(), prop_bool("Render studio preview PNGs (default true)"));
 
@@ -396,69 +396,43 @@ fn handle_tool_call(params: &Json, root: &Path) -> Result<Json, (i32, String)> {
                     }
                 }
             }
-            if let Some(ns) = args.get("normal").and_then(|v| v.as_str()) {
-                match NormalConvention::parse(ns) {
-                    Some(c) => def.normal_convention = c,
+            let target = match args.get("target") {
+                None | Some(Json::Null) => TargetEngine::Ue5,
+                Some(tv) => match tv.as_str().and_then(TargetEngine::parse) {
+                    Some(t) => t,
+                    None => {
+                        return Ok(text_result(
+                            "INVALID_TARGET: target must be 'ue5', 'unity', 'godot', or 'gltf'".into(),
+                            true,
+                        ));
+                    }
+                },
+            };
+            let explicit_normal = match args.get("normal") {
+                None | Some(Json::Null) => None,
+                Some(nv) => match nv.as_str().and_then(NormalConvention::parse) {
+                    Some(c) => Some(c),
                     None => return Ok(text_result("normal must be 'dx' or 'gl'".into(), true)),
-                }
-            }
+                },
+            };
+            def.normal_convention =
+                export::resolve_normal_convention(target, explicit_normal, def.normal_convention);
             let do_render = args.get("render").and_then(|v| v.as_bool()).unwrap_or(true);
 
             let maps = eval::evaluate(&def);
-            let report = check::check_maps(&maps);
-
-            let sz = maps.size as u32;
-            let write_res = (|| -> Result<(), String> {
-                let a = png::encode_rgb8(sz, sz, &maps.albedo_srgb8()).map_err(|e| e.to_string())?;
-                let n = png::encode_rgb8(sz, sz, &maps.normal_rgb8()).map_err(|e| e.to_string())?;
-                let o = png::encode_rgb8(sz, sz, &maps.orm_rgb8()).map_err(|e| e.to_string())?;
-                let h = png::encode_gray16(sz, sz, &maps.height_u16()).map_err(|e| e.to_string())?;
-                path_guard::safe_write_file(&out_dir, &format!("{}_albedo.png", maps.name), &a)
-                    .map_err(|e| e.to_string())?;
-                path_guard::safe_write_file(&out_dir, &format!("{}_normal.png", maps.name), &n)
-                    .map_err(|e| e.to_string())?;
-                path_guard::safe_write_file(&out_dir, &format!("{}_orm.png", maps.name), &o)
-                    .map_err(|e| e.to_string())?;
-                path_guard::safe_write_file(&out_dir, &format!("{}_height.png", maps.name), &h)
-                    .map_err(|e| e.to_string())?;
-                if do_render {
-                    let sp = render::render_sphere_rgb8(&maps, 512);
-                    let tl = render::render_tiled_2x2_rgb8(&maps, 512);
-                    let qd = render::render_quad_rgb8(&maps, &report, &sp, &tl);
-                    path_guard::safe_write_file(
-                        &out_dir,
-                        "preview-sphere.png",
-                        &png::encode_rgb8(512, 512, &sp).map_err(|e| e.to_string())?,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    path_guard::safe_write_file(
-                        &out_dir,
-                        "preview-tiled-2x2.png",
-                        &png::encode_rgb8(512, 512, &tl).map_err(|e| e.to_string())?,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    path_guard::safe_write_file(
-                        &out_dir,
-                        "preview-quad.png",
-                        &png::encode_rgb8(1024, 768, &qd).map_err(|e| e.to_string())?,
-                    )
-                    .map_err(|e| e.to_string())?;
+            let pack = match export::build_export_pack(&maps, target, do_render) {
+                Ok(p) => p,
+                Err(e) => return Ok(text_result(e, true)),
+            };
+            for f in &pack.files {
+                if let Err(e) = path_guard::safe_write_file(&out_dir, &f.name, &f.data) {
+                    return Ok(text_result(e.to_string(), true));
                 }
-                let spec_json = check::build_spec_json(&maps, &report, do_render);
-                path_guard::safe_write_file(
-                    &out_dir,
-                    "material-spec.json",
-                    spec_json.to_pretty_string().as_bytes(),
-                )
-                .map_err(|e| e.to_string())?;
-                Ok(())
-            })();
-
-            if let Err(e) = write_res {
-                return Ok(text_result(e, true));
             }
-            let spec_json = check::build_spec_json(&maps, &report, do_render);
-            Ok(text_result(spec_json.to_pretty_string(), !report.passed))
+            Ok(text_result(
+                pack.spec_json.to_pretty_string(),
+                !pack.report.passed,
+            ))
         }
         "matforge_check" => {
             let dir_rel = match args.get("dir").and_then(|v| v.as_str()) {
@@ -474,6 +448,7 @@ fn handle_tool_call(params: &Json, root: &Path) -> Result<Json, (i32, String)> {
                     let live = if out.report.passed { "PASS" } else { "FAIL" };
                     let mut m = BTreeMap::new();
                     m.insert("name".into(), Json::String(out.name));
+                    m.insert("target".into(), Json::String(out.target));
                     m.insert("verdict".into(), Json::String(live.into()));
                     if let Some(sv) = out.saved_verdict {
                         m.insert("savedVerdict".into(), Json::String(sv));

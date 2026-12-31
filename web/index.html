@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'"
+    />
+    <title>matforge — Procedural PBR Material Studio</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div class="studio-shell">
+      <header class="topbar" role="banner">
+        <div class="brand-group">
+          <svg
+            class="brand-mark"
+            width="20"
+            height="20"
+            viewBox="0 0 24 24"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path
+              d="M12 2.2 20.5 7.1v9.8L12 21.8 3.5 16.9V7.1L12 2.2Z"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linejoin="round"
+            />
+            <path
+              d="M12 2.2 20.5 7.1 12 12 3.5 7.1 12 2.2Z"
+              fill="currentColor"
+              fill-opacity="0.16"
+            />
+            <path
+              d="M12 12v9.8M20.5 7.1 12 12 3.5 7.1"
+              stroke="currentColor"
+              stroke-width="1.4"
+              stroke-linejoin="round"
+              stroke-opacity="0.72"
+            />
+          </svg>
+          <span class="brand-name">matforge</span>
+          <span class="brand-meta" id="brand-version">v0.1.0</span>
+          <span class="topbar-sep" aria-hidden="true"></span>
+          <span class="runtime-pill" id="wasm-status">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span class="status-label">WASM</span>
+          </span>
+        </div>
+
+        <div class="topbar-center">
+          <span class="verdict-pill" id="top-verdict" data-state="pending">—</span>
+          <span class="metric-chip" id="top-latency" title="Last WASM build time">— ms</span>
+          <div class="seg-control compact" role="group" aria-label="Texture resolution">
+            <button type="button" class="seg-btn" data-size="256">256</button>
+            <button type="button" class="seg-btn is-active" data-size="512">512</button>
+            <button type="button" class="seg-btn" data-size="1024">1024</button>
+          </div>
+          <div class="seed-control">
+            <span class="seed-label">Seed</span>
+            <input
+              id="seed-input"
+              class="seed-input"
+              type="text"
+              inputmode="numeric"
+              aria-label="Material seed"
+              spellcheck="false"
+              value="888"
+            />
+            <button
+              type="button"
+              class="icon-btn"
+              id="btn-random-seed"
+              title="Randomize seed"
+              aria-label="Randomize seed"
+            >
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path
+                  d="M13 3.5v3h-3M3 12.5v-3h3"
+                  stroke="currentColor"
+                  stroke-width="1.4"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+                <path
+                  d="M12.7 6.5A5.2 5.2 0 0 0 3.9 4.9L3 5.8M3.3 9.5a5.2 5.2 0 0 0 8.8 1.6l.9-.9"
+                  stroke="currentColor"
+                  stroke-width="1.4"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="export-group">
+          <label class="sr-only" for="target-select">Export engine target</label>
+          <select id="target-select" class="target-select" aria-label="Export engine target">
+            <option value="ue5">UE5</option>
+            <option value="unity">Unity</option>
+            <option value="godot">Godot 4</option>
+            <option value="gltf" selected>glTF 2.0</option>
+          </select>
+          <button type="button" class="primary-btn" id="btn-download-zip">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M8 2.5v7.5m0 0L5 7m3 3 3-3M3 12.5h10"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span id="download-btn-label">Download .zip</span>
+          </button>
+        </div>
+      </header>
+
+      <div class="workspace">
+        <aside class="left-rail" aria-label="Materials and DSL editor">
+          <div class="rail-tabs" role="tablist">
+            <button
+              type="button"
+              class="rail-tab is-active"
+              id="tab-presets"
+              role="tab"
+              aria-selected="true"
+              aria-controls="panel-presets"
+            >
+              Presets <span class="tab-count" id="preset-count">12</span>
+            </button>
+            <button
+              type="button"
+              class="rail-tab"
+              id="tab-editor"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-editor"
+            >
+              .mf Editor
+            </button>
+          </div>
+
+          <div class="rail-panel is-active" id="panel-presets" role="tabpanel" aria-labelledby="tab-presets">
+            <div class="preset-list" id="preset-list"></div>
+          </div>
+
+          <div class="rail-panel editor-panel" id="panel-editor" role="tabpanel" aria-labelledby="tab-editor" hidden>
+            <div class="editor-toolbar">
+              <div class="editor-title-group">
+                <span class="editor-file" id="editor-filename">damascus_steel.mf</span>
+                <span
+                  class="editor-normal-badge"
+                  id="editor-normal-badge"
+                  title="Script specifies DirectX (-Y) normal export; viewport renders with OpenGL (+Y) convention"
+                  hidden
+                >Preview: GL (+Y)</span>
+              </div>
+              <div class="editor-actions">
+                <button type="button" class="ghost-btn" id="btn-reset-dsl" title="Reset to preset source">
+                  Reset
+                </button>
+                <button type="button" class="run-btn" id="btn-run-dsl" title="Rebuild in WASM (Cmd/Ctrl+Enter)">
+                  Run
+                </button>
+              </div>
+            </div>
+            <div class="editor-error" id="editor-error" role="alert" hidden></div>
+            <div class="editor-wrap">
+              <pre class="editor-gutter" id="editor-gutter" aria-hidden="true">1</pre>
+              <textarea
+                id="dsl-editor"
+                class="dsl-textarea"
+                spellcheck="false"
+                autocomplete="off"
+                autocorrect="off"
+                autocapitalize="off"
+                aria-label="matforge DSL source editor"
+              ></textarea>
+            </div>
+            <div class="editor-footer">
+              <span class="editor-hint-wrap"><span class="kbd-combo"><kbd>Cmd</kbd><span class="kbd-sep">/</span><kbd>Ctrl</kbd><span class="kbd-sep">+</span><kbd>Enter</kbd></span><span class="kbd-label">to run</span></span>
+              <span id="editor-byte-count">0 B</span>
+            </div>
+          </div>
+        </aside>
+
+        <main class="viewport-stage" aria-label="3D PBR Viewport">
+          <canvas id="gl-canvas" class="gl-canvas" aria-label="Interactive WebGL2 PBR preview"></canvas>
+
+          <div class="viewport-title-overlay">
+            <h1 class="active-title" id="active-title">Damascus Steel</h1>
+            <p class="active-subtitle" id="active-subtitle">512px · seed 888 · GL normal</p>
+          </div>
+
+          <div class="floating-pill top-pill" role="group" aria-label="Viewport channel view">
+            <button type="button" class="pill-btn is-active" data-view="pbr">3D PBR</button>
+            <button type="button" class="pill-btn" data-view="albedo">Albedo</button>
+            <button type="button" class="pill-btn" data-view="normal">Normal</button>
+            <button type="button" class="pill-btn" data-view="orm">ORM</button>
+            <button type="button" class="pill-btn" data-view="height">Height</button>
+            <button type="button" class="pill-btn" data-view="seam">2×2 Seam</button>
+          </div>
+
+          <div class="floating-pill bottom-pill">
+            <div class="pill-group" role="group" aria-label="Preview geometry">
+              <button type="button" class="pill-btn is-active" data-geo="sphere">Sphere</button>
+              <button type="button" class="pill-btn" data-geo="cube">Cube</button>
+              <button type="button" class="pill-btn" data-geo="plane">Plane 2×2</button>
+            </div>
+            <span class="pill-divider" aria-hidden="true"></span>
+            <div class="pill-group" role="group" aria-label="Lighting rig">
+              <button type="button" class="pill-btn is-active" data-rig="studio">Studio</button>
+              <button type="button" class="pill-btn" data-rig="overcast">Overcast</button>
+              <button type="button" class="pill-btn" data-rig="golden">Golden</button>
+            </div>
+            <span class="pill-divider" aria-hidden="true"></span>
+            <div class="pill-group" role="group" aria-label="Render toggles">
+              <button type="button" class="pill-btn is-active" id="btn-displace" aria-pressed="true">
+                Displace
+              </button>
+              <button type="button" class="pill-btn" id="btn-turntable" aria-pressed="false">
+                Spin
+              </button>
+            </div>
+          </div>
+
+          <div class="viewport-hint" id="viewport-hint">
+            Drag orbit · Scroll zoom · Shift + Drag light
+          </div>
+
+          <div class="viewport-toast" id="viewport-toast" role="status" aria-live="polite" hidden></div>
+          <div class="gl-fallback" id="gl-fallback" hidden>
+            <p>WebGL2 context could not be initialized in this browser.</p>
+          </div>
+        </main>
+
+        <aside class="right-rail" aria-label="PBR verification and maps">
+          <section class="inspector-section">
+            <div class="section-head">
+              <h2>Physical Gates</h2>
+              <span class="section-badge" id="gates-summary">0/4</span>
+            </div>
+            <div class="gate-list" id="gate-list">
+              <div class="gate-row" data-gate="PBR_SEAM_DISCONTINUITY">
+                <div class="gate-top">
+                  <span class="gate-name">Seam</span>
+                  <span class="gate-status">—</span>
+                </div>
+                <div class="gate-meta">
+                  <span class="gate-value">—</span>
+                  <span class="gate-thresh">≤ 0.04</span>
+                </div>
+              </div>
+              <div class="gate-row" data-gate="PBR_ALBEDO_RANGE">
+                <div class="gate-top">
+                  <span class="gate-name">Albedo</span>
+                  <span class="gate-status">—</span>
+                </div>
+                <div class="gate-meta">
+                  <span class="gate-value">—</span>
+                  <span class="gate-thresh">≥ 98%</span>
+                </div>
+              </div>
+              <div class="gate-row" data-gate="PBR_NORMAL_INVALID">
+                <div class="gate-top">
+                  <span class="gate-name">Normal</span>
+                  <span class="gate-status">—</span>
+                </div>
+                <div class="gate-meta">
+                  <span class="gate-value">—</span>
+                  <span class="gate-thresh">100%</span>
+                </div>
+              </div>
+              <div class="gate-row" data-gate="PBR_ROUGHNESS_FLAT">
+                <div class="gate-top">
+                  <span class="gate-name">Roughness</span>
+                  <span class="gate-status">—</span>
+                </div>
+                <div class="gate-meta">
+                  <span class="gate-value">—</span>
+                  <span class="gate-thresh">σ ≥ 0.015</span>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="inspector-section">
+            <div class="section-head maps-head">
+              <h2>Channel Maps</h2>
+              <span class="section-sub" id="maps-res-label">512²</span>
+            </div>
+            <div class="orm-legend" title="Linear channel packing in ORM texture">
+              <span>ORM</span>
+              <span class="orm-ch orm-r">R:AO</span>
+              <span class="orm-sep">·</span>
+              <span class="orm-ch orm-g">G:Rough</span>
+              <span class="orm-sep">·</span>
+              <span class="orm-ch orm-b">B:Metal</span>
+            </div>
+            <div class="thumb-grid">
+              <button type="button" class="thumb-card" data-view-target="albedo">
+                <canvas id="thumb-albedo" width="128" height="128"></canvas>
+                <span class="thumb-label">Albedo <small>sRGB</small></span>
+              </button>
+              <button type="button" class="thumb-card" data-view-target="normal">
+                <canvas id="thumb-normal" width="128" height="128"></canvas>
+                <span class="thumb-label">Normal <small>GL +Y</small></span>
+              </button>
+              <button type="button" class="thumb-card" data-view-target="orm">
+                <canvas id="thumb-orm" width="128" height="128"></canvas>
+                <span class="thumb-label">ORM <small>AO·R·M</small></span>
+              </button>
+              <button type="button" class="thumb-card" data-view-target="height">
+                <canvas id="thumb-height" width="128" height="128"></canvas>
+                <span class="thumb-label">Height <small>16-bit</small></span>
+              </button>
+            </div>
+          </section>
+
+          <section class="inspector-section spec-section">
+            <div class="section-head">
+              <h2>Material Spec</h2>
+            </div>
+            <dl class="spec-dl">
+              <div class="spec-row">
+                <dt>Surface</dt>
+                <dd id="spec-surface">—</dd>
+              </div>
+              <div class="spec-row">
+                <dt>Tiling</dt>
+                <dd id="spec-tiling">—</dd>
+              </div>
+              <div class="spec-row">
+                <dt>Normal</dt>
+                <dd id="spec-normal">GL (+Y)</dd>
+              </div>
+              <div class="spec-row">
+                <dt>Target</dt>
+                <dd id="spec-target">glTF 2.0</dd>
+              </div>
+              <div class="spec-row">
+                <dt>Engine</dt>
+                <dd id="spec-wasm">—</dd>
+              </div>
+              <div class="spec-row">
+                <dt>Build</dt>
+                <dd id="spec-latency">—</dd>
+              </div>
+            </dl>
+          </section>
+
+          <footer class="rail-footer">
+            <span class="mono-dim">0 crates · 0 CDN · pure WebGL2</span>
+          </footer>
+        </aside>
+      </div>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

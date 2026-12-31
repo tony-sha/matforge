@@ -108,81 +108,89 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-/// Filters scanlines using adaptive Sub(1) / Up(2) / Paeth(4) selection (parallelized across cores).
+/// Filters scanlines using adaptive Sub(1) / Up(2) / Paeth(4) selection (parallelized across cores on native).
 fn filter_scanlines(raw: &[u8], width: usize, height: usize, bpp: usize) -> Vec<u8> {
     let stride = width * bpp;
     let out_stride = stride + 1;
     let mut filtered = vec![0u8; out_stride * height];
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(height.max(1));
-    let chunk_rows = (height + threads - 1) / threads;
+    let run_chunk = |y_start: usize, chunk: &mut [u8]| {
+        let rows = chunk.len() / out_stride;
+        let mut cand = vec![0u8; stride];
+        for ry in 0..rows {
+            let y = y_start + ry;
+            let row = &raw[y * stride..(y + 1) * stride];
+            let prev = if y == 0 {
+                None
+            } else {
+                Some(&raw[(y - 1) * stride..y * stride])
+            };
+            let dst = &mut chunk[ry * out_stride..(ry + 1) * out_stride];
 
-    std::thread::scope(|scope| {
-        let chunks: Vec<&mut [u8]> = filtered.chunks_mut(chunk_rows * out_stride).collect();
-        for (ti, chunk) in chunks.into_iter().enumerate() {
-            let y_start = ti * chunk_rows;
-            scope.spawn(move || {
-                let rows = chunk.len() / out_stride;
-                let mut cand = vec![0u8; stride];
-                for ry in 0..rows {
-                    let y = y_start + ry;
-                    let row = &raw[y * stride..(y + 1) * stride];
-                    let prev = if y == 0 {
-                        None
-                    } else {
-                        Some(&raw[(y - 1) * stride..y * stride])
-                    };
-                    let dst = &mut chunk[ry * out_stride..(ry + 1) * out_stride];
+            // Filter 1: Sub (fast & very effective for PBR textures)
+            let mut sad1 = 0u64;
+            for i in 0..stride {
+                let a = if i >= bpp { row[i - bpp] } else { 0 };
+                let v = row[i].wrapping_sub(a);
+                cand[i] = v;
+                sad1 += (v as i8 as i32).unsigned_abs() as u64;
+            }
+            let mut best_type = 1u8;
+            let mut best_sad = sad1;
+            dst[1..].copy_from_slice(&cand);
 
-                    // Filter 1: Sub (fast & very effective for PBR textures)
-                    let mut sad1 = 0u64;
-                    for i in 0..stride {
-                        let a = if i >= bpp { row[i - bpp] } else { 0 };
-                        let v = row[i].wrapping_sub(a);
-                        cand[i] = v;
-                        sad1 += (v as i8 as i32).unsigned_abs() as u64;
-                    }
-                    let mut best_type = 1u8;
-                    let mut best_sad = sad1;
-                    dst[1..].copy_from_slice(&cand);
-
-                    // Filter 2: Up
-                    if let Some(p) = prev {
-                        let mut sad2 = 0u64;
-                        for i in 0..stride {
-                            let v = row[i].wrapping_sub(p[i]);
-                            cand[i] = v;
-                            sad2 += (v as i8 as i32).unsigned_abs() as u64;
-                        }
-                        if sad2 < best_sad {
-                            best_sad = sad2;
-                            best_type = 2;
-                            dst[1..].copy_from_slice(&cand);
-                        }
-
-                        // Filter 4: Paeth
-                        let mut sad4 = 0u64;
-                        for i in 0..stride {
-                            let a = if i >= bpp { row[i - bpp] } else { 0 };
-                            let b = p[i];
-                            let c = if i >= bpp { p[i - bpp] } else { 0 };
-                            let v = row[i].wrapping_sub(paeth(a, b, c));
-                            cand[i] = v;
-                            sad4 += (v as i8 as i32).unsigned_abs() as u64;
-                        }
-                        if sad4 < best_sad {
-                            best_type = 4;
-                            dst[1..].copy_from_slice(&cand);
-                        }
-                    }
-
-                    dst[0] = best_type;
+            // Filter 2: Up
+            if let Some(p) = prev {
+                let mut sad2 = 0u64;
+                for i in 0..stride {
+                    let v = row[i].wrapping_sub(p[i]);
+                    cand[i] = v;
+                    sad2 += (v as i8 as i32).unsigned_abs() as u64;
                 }
-            });
+                if sad2 < best_sad {
+                    best_sad = sad2;
+                    best_type = 2;
+                    dst[1..].copy_from_slice(&cand);
+                }
+
+                // Filter 4: Paeth
+                let mut sad4 = 0u64;
+                for i in 0..stride {
+                    let a = if i >= bpp { row[i - bpp] } else { 0 };
+                    let b = p[i];
+                    let c = if i >= bpp { p[i - bpp] } else { 0 };
+                    let v = row[i].wrapping_sub(paeth(a, b, c));
+                    cand[i] = v;
+                    sad4 += (v as i8 as i32).unsigned_abs() as u64;
+                }
+                if sad4 < best_sad {
+                    best_type = 4;
+                    dst[1..].copy_from_slice(&cand);
+                }
+            }
+
+            dst[0] = best_type;
         }
-    });
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(height.max(1));
+        let chunk_rows = (height + threads - 1) / threads;
+
+        std::thread::scope(|scope| {
+            let chunks: Vec<&mut [u8]> = filtered.chunks_mut(chunk_rows * out_stride).collect();
+            for (ti, chunk) in chunks.into_iter().enumerate() {
+                let y_start = ti * chunk_rows;
+                scope.spawn(move || run_chunk(y_start, chunk));
+            }
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    run_chunk(0, &mut filtered);
 
     filtered
 }

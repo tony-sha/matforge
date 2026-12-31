@@ -9,6 +9,7 @@ authors = ["tony-sha <tony-sha@users.noreply.github.com>"]
 [lib]
 name = "matforge"
 path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "matforge"
